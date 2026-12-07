@@ -591,6 +591,8 @@
     "expandGroup": "Expand group",
     "expandSearch": "Expand search",
     "expandToolbar": "Expand toolbar",
+    "folderEmpty": "This directory is empty",
+    "folderItemCount": "{count} items",
     "goToLogin": "Go to login",
     "groupCatalogAria": "Quick group navigation",
     "groupNameEmpty": "Group name cannot be empty",

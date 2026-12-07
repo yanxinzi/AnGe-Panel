@@ -2,13 +2,16 @@
 import { VueDraggable } from 'vue-draggable-plus'
 import type { DropdownOption } from 'naive-ui'
 import { NBackTop, NDropdown, NEllipsis, NModal, NSkeleton, NSpin, useDialog, useMessage } from 'naive-ui'
-import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import AppIcon from './components/AppIcon/index.vue'
+import FolderGroup from './components/FolderGroup.vue'
+import { FOLDER_CONTEXT_KEY, type FolderContext, type FolderGroupData } from './components/folderContext'
 import { Clock, SearchBox } from '@/components/deskModule'
 import { SvgIcon } from '@/components/common'
 import { deletes, edit, getListWithGroups, saveSortBatch } from '@/api/panel/itemIcon'
 import { edit as editGroupApi, saveSort as saveGroupSortApi } from '@/api/panel/itemIconGroup'
 import { copyToClipboard, isImeComposing, isSafeNavigationUrl, resetMobileViewportScale, sanitizeFooterHtml, setTitle, toSafeCssUrl, updateLocalUserInfo } from '@/utils/cmn'
+import { clearActiveCollapseTimers, createCollapseTransitionHandlers } from '@/utils/collapseTransition'
 import { renderLanguageOptionIcon } from '@/utils/choiceIcons'
 import { languageOptions } from '@/utils/defaultData'
 import { computeGroupsMaxLinkCount, getItemExtraUrls, itemHasLinkSlot, resolveLinkSlotLabel } from '@/utils/linkSlots'
@@ -58,6 +61,7 @@ const currentAddItemIconGroupId = ref<number | undefined>()
 const GROUP_TYPE_STORAGE_KEY = 'sp_home_active_group_type'
 const SKELETON_LAYOUT_STORAGE_KEY = 'sp_home_skeleton_layout_v1'
 const COLLAPSED_GROUPS_STORAGE_KEY = 'sp_home_collapsed_groups_v1'
+const EXPANDED_FOLDERS_STORAGE_KEY = 'sp_home_expanded_folders_v1'
 const ACTIVE_LINK_SLOT_STORAGE_KEY = 'sp_home_active_link_slot_v1'
 type SkeletonLayoutCache = Partial<Record<'website' | 'webpage', number[]>>
 type ActiveLinkSlot = number
@@ -112,6 +116,40 @@ function saveCollapsedGroupMap(map: Record<number, boolean>) {
       .map(key => Number(key))
       .filter(id => Number.isFinite(id) && id > 0)
     window.localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify(ids))
+  }
+  catch {
+    // ignore storage errors
+  }
+}
+
+function loadExpandedFolderMap(): Record<number, boolean> {
+  try {
+    const raw = window.localStorage.getItem(EXPANDED_FOLDERS_STORAGE_KEY)
+    if (!raw)
+      return {}
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed))
+      return {}
+    const next: Record<number, boolean> = {}
+    for (const item of parsed) {
+      const id = Number(item)
+      if (Number.isFinite(id) && id > 0)
+        next[id] = true
+    }
+    return next
+  }
+  catch {
+    return {}
+  }
+}
+
+function saveExpandedFolderMap(map: Record<number, boolean>) {
+  try {
+    const ids = Object.keys(map)
+      .filter(key => map[Number(key)])
+      .map(key => Number(key))
+      .filter(id => Number.isFinite(id) && id > 0)
+    window.localStorage.setItem(EXPANDED_FOLDERS_STORAGE_KEY, JSON.stringify(ids))
   }
   catch {
     // ignore storage errors
@@ -256,6 +294,34 @@ const isSavingBrandTitle = ref(false)
 const brandTitleInputRef = ref<HTMLInputElement | null>(null)
 let suppressBrandBlurCommit = false
 const collapsedGroupMap = ref<Record<number, boolean>>(loadCollapsedGroupMap())
+const expandedFolderMap = ref<Record<number, boolean>>(loadExpandedFolderMap())
+
+// ---- 多层级目录 ----
+const childGroupsMap = computed(() => {
+  const map = new Map<number, FolderGroupData[]>()
+  for (const group of filterItems.value) {
+    const parentId = Number(group.parentId || 0)
+    if (!parentId)
+      continue
+    const list = map.get(parentId)
+    if (list)
+      list.push(group)
+    else
+      map.set(parentId, [group])
+  }
+  return map
+})
+
+/** 顶层目录才渲染成「分组区块」；子目录渲染成父分组宫格内的文件夹图块 */
+const sectionGroups = computed<ItemGroup[]>(() =>
+  filterItems.value.filter((group) => {
+    const parentId = Number(group.parentId || 0)
+    if (!parentId)
+      return true
+    // 搜索态下父目录不在当前视图时自行成节，避免命中内容凭空消失
+    return !filterItems.value.some(parent => Number(parent.id) === parentId)
+  }),
+)
 const canDragGroups = computed(() =>
   isLoggedIn.value
   && !isFilteredView.value
@@ -265,18 +331,101 @@ const canDragGroups = computed(() =>
   && !isSavingGroupSort.value
   && editingGroupId.value === null,
 )
-const hasToggleableGroups = computed(() => !isSearching.value && filterItems.value.length > 0)
+const hasToggleableGroups = computed(() => !isSearching.value && sectionGroups.value.length > 0)
 const allGroupsCollapsed = computed(() =>
-  hasToggleableGroups.value && filterItems.value.every(g => Boolean(g.id && collapsedGroupMap.value[g.id])),
+  hasToggleableGroups.value && sectionGroups.value.every(g => Boolean(g.id && collapsedGroupMap.value[g.id])),
 )
 const draggableGroups = computed<ItemGroup[]>({
-  get: () => filterItems.value,
+  get: () => sectionGroups.value,
   set: (next) => {
     if (isFilteredView.value)
       return
-    items.value = next
-    filterItems.value = next
+    // 顶层目录按新顺序写回，子目录保持原有相对位置追加在后（不影响各自父目录内的排序）
+    const rest = items.value.filter(group => Number(group.parentId || 0) !== 0)
+    items.value = [...next, ...rest]
+    refreshFilteredView()
   },
+})
+
+// ---- 多层级目录（子目录树与展开状态，见上方 childGroupsMap / sectionGroups）----
+function childGroupsOf(groupId?: number): FolderGroupData[] {
+  if (!groupId)
+    return []
+  return childGroupsMap.value.get(groupId) || []
+}
+
+function folderGroupItems(groupId?: number): Panel.ItemInfo[] {
+  if (!groupId)
+    return []
+  const group = items.value.find(g => Number(g.id) === groupId)
+  return group?.items || []
+}
+
+function isFolderExpanded(groupId?: number): boolean {
+  if (!groupId)
+    return false
+  return Boolean(expandedFolderMap.value[groupId])
+}
+
+function setFolderExpanded(groupId: number, expanded: boolean) {
+  const next = { ...expandedFolderMap.value }
+  if (expanded)
+    next[groupId] = true
+  else
+    delete next[groupId]
+  expandedFolderMap.value = next
+  saveExpandedFolderMap(next)
+}
+
+function toggleFolderExpanded(groupId: number) {
+  setFolderExpanded(groupId, !isFolderExpanded(groupId))
+}
+
+/** 搜索态下目录的祖先路径（含自身），用于内嵌区顶部面包屑 */
+function folderPathOf(groupId?: number): string[] {
+  if (!groupId || !isSearching.value)
+    return []
+  const titles: string[] = []
+  let cursor = groupId
+  let guard = 0
+  while (cursor && guard < 8) {
+    guard++
+    const node = items.value.find(g => Number(g.id) === cursor)
+    if (!node)
+      break
+    titles.unshift(node.title || '')
+    cursor = Number(node.parentId || 0)
+  }
+  return titles
+}
+
+provide<FolderContext>(FOLDER_CONTEXT_KEY, {
+  ui: () => ({
+    itemSize: isMobile.value ? 64 : 60,
+    isLoggedIn: isLoggedIn.value,
+    cleanMode: isCleanMode.value,
+    infoStyle: panelState.panelConfig.iconStyle === PanelPanelConfigStyleEnum.info,
+    hideItemTitle: Boolean(panelState.panelConfig.iconTextIconHideTitle),
+    hideItemDescription: Boolean(panelState.panelConfig.iconTextInfoHideDescription),
+    iconTextColor: panelState.panelConfig.iconTextColor,
+  }),
+  item: {
+    href: item => resolveItemActiveUrl(item),
+    safeHref: url => getSafeItemHref(url),
+    click: (e, groupIndex, item) => handleItemAnchorClick(e, groupIndex, item),
+    dblclick: (e, item) => handleItemAnchorDblClick(e, item),
+    keydown: (e, groupIndex, item) => handleItemKeydown(e, groupIndex, item),
+    contextmenu: (e, groupIndex, item) => handleContextMenu(e, groupIndex, item),
+    touchstart: (e, item) => handleItemTouchStart(e, item),
+    touchmove: e => handleItemTouchMove(e),
+    touchend: e => handleItemTouchEnd(e),
+  },
+  isExpanded: groupId => isFolderExpanded(groupId),
+  toggle: groupId => toggleFolderExpanded(groupId),
+  itemsOf: groupId => folderGroupItems(groupId),
+  groupsOf: groupId => childGroupsOf(groupId),
+  pathOf: groupId => folderPathOf(groupId),
+  onLayoutSettled: () => nextTick(() => recalcCatalogDots()),
 })
 let dragResetTimer: ReturnType<typeof setTimeout> | null = null
 let dragChosenActive = false
@@ -291,8 +440,6 @@ let suppressBlurCommit = false
 const DBLCLICK_DELAY_MS = 220
 let groupTitleClickTimer: ReturnType<typeof setTimeout> | null = null
 let itemClickTimer: ReturnType<typeof setTimeout> | null = null
-const collapseCleanupMap = new WeakMap<HTMLElement, () => void>()
-const activeCollapseTimers = new Set<ReturnType<typeof setTimeout>>()
 let mainResizeObserver: ResizeObserver | null = null
 let touchLongPressTimer: ReturnType<typeof setTimeout> | null = null
 let resetLongPressFlagTimer: ReturnType<typeof setTimeout> | null = null
@@ -1909,10 +2056,6 @@ function itemFrontEndSearch(keyword?: string) {
   nextTick(() => recalcCatalogDots())
 }
 
-function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
-
 function isGroupCollapsed(groupId?: number): boolean {
   if (!groupId || isSearching.value)
     return false
@@ -1935,7 +2078,7 @@ function handleToggleAllGroupsCollapsed() {
     return
   const nextCollapsed = !allGroupsCollapsed.value
   const nextMap = { ...collapsedGroupMap.value }
-  for (const g of filterItems.value) {
+  for (const g of sectionGroups.value) {
     if (!g.id)
       continue
     if (nextCollapsed)
@@ -2300,120 +2443,31 @@ async function handleGroupDragUpdate(evt: any) {
   }
 }
 
-function clearCollapseWatcher(el: HTMLElement) {
-  const cleanup = collapseCleanupMap.get(el)
-  if (cleanup) {
-    cleanup()
-    collapseCleanupMap.delete(el)
-  }
-}
-
-function resetCollapseTransitionStyles(el: HTMLElement) {
-  clearCollapseWatcher(el)
-  el.style.height = ''
-  el.style.opacity = ''
-  el.style.transition = ''
-  el.style.clipPath = ''
-  el.style.willChange = ''
-}
-
-function finishCollapseTransition(el: HTMLElement, done: () => void, fallbackMs: number) {
-  clearCollapseWatcher(el)
-  let finished = false
-  let timer: ReturnType<typeof setTimeout> | null = null
-
-  const onEnd = (e: TransitionEvent) => {
-    if (e.target === el && e.propertyName === 'height')
-      complete()
-  }
-
-  function complete() {
-    if (finished)
-      return
-    finished = true
-    el.removeEventListener('transitionend', onEnd)
-    if (timer !== null) {
-      clearTimeout(timer)
-      activeCollapseTimers.delete(timer)
-      timer = null
-    }
-    collapseCleanupMap.delete(el)
-    done()
-  }
-
-  el.addEventListener('transitionend', onEnd)
-  timer = setTimeout(complete, fallbackMs)
-  activeCollapseTimers.add(timer)
-  collapseCleanupMap.set(el, () => {
-    finished = true
-    el.removeEventListener('transitionend', onEnd)
-    if (timer !== null) {
-      clearTimeout(timer)
-      activeCollapseTimers.delete(timer)
-      timer = null
-    }
-  })
-}
+// 一级目录折叠动画与子目录展开共用同一实现（src/utils/collapseTransition.ts）
+const groupCollapseHandlers = createCollapseTransitionHandlers(() => nextTick(() => recalcCatalogDots()))
 
 function onGroupCollapseBeforeEnter(el: Element) {
-  const target = el as HTMLElement
-  clearCollapseWatcher(target)
-  if (prefersReducedMotion())
-    return
-  target.style.height = '0px'
-  target.style.opacity = '0'
-  target.style.clipPath = 'inset(0 -32px 0 -32px)'
-  target.style.willChange = 'height, opacity'
+  groupCollapseHandlers.beforeEnter(el)
 }
 
 function onGroupCollapseEnter(el: Element, done: () => void) {
-  const target = el as HTMLElement
-  if (prefersReducedMotion()) {
-    done()
-    return
-  }
-  const endHeight = target.scrollHeight
-  // 触发一次强制回流使初始高度 0 生效，确保展开过渡流畅
-  target.getBoundingClientRect()
-  target.style.transition = 'height 220ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms cubic-bezier(0.16, 1, 0.3, 1)'
-  target.style.height = `${endHeight}px`
-  target.style.opacity = '1'
-  finishCollapseTransition(target, done, 260)
+  groupCollapseHandlers.enter(el, done)
 }
 
 function onGroupCollapseAfterEnter(el: Element) {
-  resetCollapseTransitionStyles(el as HTMLElement)
-  nextTick(() => recalcCatalogDots())
+  groupCollapseHandlers.afterEnter(el)
 }
 
 function onGroupCollapseBeforeLeave(el: Element) {
-  const target = el as HTMLElement
-  clearCollapseWatcher(target)
-  if (prefersReducedMotion())
-    return
-  target.style.height = `${target.scrollHeight}px`
-  target.style.opacity = '1'
-  target.style.clipPath = 'inset(0 -32px 0 -32px)'
-  target.style.willChange = 'height, opacity'
+  groupCollapseHandlers.beforeLeave(el)
 }
 
 function onGroupCollapseLeave(el: Element, done: () => void) {
-  const target = el as HTMLElement
-  if (prefersReducedMotion()) {
-    done()
-    return
-  }
-  // 触发一次强制回流使起始高度生效，确保收缩过渡流畅
-  target.getBoundingClientRect()
-  target.style.transition = 'height 200ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms cubic-bezier(0.16, 1, 0.3, 1)'
-  target.style.height = '0px'
-  target.style.opacity = '0'
-  finishCollapseTransition(target, done, 240)
+  groupCollapseHandlers.leave(el, done)
 }
 
 function onGroupCollapseAfterLeave(el: Element) {
-  resetCollapseTransitionStyles(el as HTMLElement)
-  nextTick(() => recalcCatalogDots())
+  groupCollapseHandlers.afterLeave(el)
 }
 
 function handleEditItem(item: Panel.ItemInfo) {
@@ -2621,9 +2675,7 @@ onUnmounted(() => {
     clearTimeout(dragResetTimer)
     dragResetTimer = null
   }
-  for (const timer of activeCollapseTimers)
-    clearTimeout(timer)
-  activeCollapseTimers.clear()
+  clearActiveCollapseTimers()
 })
 </script>
 
@@ -3509,6 +3561,21 @@ onUnmounted(() => {
                 @leave-cancelled="onGroupCollapseAfterLeave"
               >
                 <div v-show="!isGroupCollapsed(itemGroup.id)" class="sp-group-body">
+                  <!-- 子目录（多层级目录）：网页收藏分组内的目录以卡片形式列出，保证嵌套内容可见 -->
+                  <div
+                    v-if="currentGroupType === 'webpage' && childGroupsOf(itemGroup.id).length"
+                    class="sp-folder-band sp-icon-info-grid"
+                    :style="iconGridGapStyle"
+                  >
+                    <FolderGroup
+                      v-for="child in childGroupsOf(itemGroup.id)"
+                      :key="`folder-${child.id}`"
+                      :group="child"
+                      :group-index="itemGroupIndex"
+                      :path="[itemGroup.title || '']"
+                      :info-style="true"
+                    />
+                  </div>
                   <!-- 网页收藏分组：支持长按直接拖拽与跨组拖拽 -->
                   <div v-if="currentGroupType === 'webpage'">
                     <div v-if="itemGroup.items">
@@ -3625,6 +3692,22 @@ onUnmounted(() => {
 
                   <!-- 网站导航分组：详情卡片 / 小图标宫格（长按 350ms 即可组内或跨组拖拽排序） -->
                   <div v-else>
+                    <!-- 子目录（多层级目录）：作为父分组内的文件夹图块 -->
+                    <div
+                      v-if="childGroupsOf(itemGroup.id).length"
+                      class="sp-folder-band"
+                      :class="panelState.panelConfig.iconStyle === PanelPanelConfigStyleEnum.info ? 'sp-icon-info-grid' : 'sp-icon-compact-grid'"
+                      :style="iconGridGapStyle"
+                    >
+                      <FolderGroup
+                        v-for="child in childGroupsOf(itemGroup.id)"
+                        :key="`folder-${child.id}`"
+                        :group="child"
+                        :group-index="itemGroupIndex"
+                        :path="[itemGroup.title || '']"
+                        :info-style="panelState.panelConfig.iconStyle === PanelPanelConfigStyleEnum.info"
+                      />
+                    </div>
                     <!-- 详情卡片 -->
                     <div v-if="panelState.panelConfig.iconStyle === PanelPanelConfigStyleEnum.info">
                       <div v-if="itemGroup.items">
@@ -3784,13 +3867,13 @@ onUnmounted(() => {
 
     <!-- 左侧分组目录轨 -->
     <nav
-      v-if="panelState.panelConfig.leftCatalogShow !== false && !isMobile && filterItems.length > 1"
+      v-if="panelState.panelConfig.leftCatalogShow !== false && !isMobile && sectionGroups.length > 1"
       class="sp-left-catalog"
       :aria-label="$t('panelHome.groupCatalogAria')"
     >
       <div class="sp-catalog-track">
         <button
-          v-for="group in filterItems"
+          v-for="group in sectionGroups"
           :key="`catalog-${group.id}`"
           type="button"
           class="sp-catalog-dot"
@@ -4709,6 +4792,11 @@ onUnmounted(() => {
   justify-content: space-between;
   row-gap: var(--sp-icon-row-gap, 15px);
   column-gap: var(--sp-icon-col-gap, 15px);
+}
+
+/* 多层级目录：分组内的子目录区（列宽/间距复用宫格类，只补与下方内容的间距） */
+.sp-folder-band {
+  margin-bottom: var(--sp-icon-row-gap, 15px);
 }
 
 .sp-empty-add-card {

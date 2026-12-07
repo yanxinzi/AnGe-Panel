@@ -591,6 +591,8 @@
     "expandGroup": "展开分组",
     "expandSearch": "展开搜索",
     "expandToolbar": "展开工具栏",
+    "folderEmpty": "此目录暂无内容",
+    "folderItemCount": "共 {count} 项",
     "goToLogin": "前往登录",
     "groupCatalogAria": "分组快速跳转",
     "groupNameEmpty": "分组名称不能为空",

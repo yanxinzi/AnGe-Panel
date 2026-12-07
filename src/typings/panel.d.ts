@@ -29,6 +29,7 @@ declare namespace Panel {
         title?: string
         description?: string
         sort?: number
+        parentId?: number
         groupType?: 'website' | 'webpage'
         isPrivate?: boolean
         items?: ItemInfo[]

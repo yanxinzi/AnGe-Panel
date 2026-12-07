@@ -584,6 +584,8 @@
     "expandAllGroups": "全部展開",
     "expandGroup": "展開分組",
     "expandSearch": "展開搜尋",
+    "folderEmpty": "此目錄尚無內容",
+    "folderItemCount": "共 {count} 項",
     "goToLogin": "前往登入",
     "groupCatalogAria": "分組快速跳轉",
     "groupNameEmpty": "分組名稱不能為空",
