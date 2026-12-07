@@ -27,6 +27,7 @@ type itemIconGroupEditRequest struct {
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	Sort        int    `json:"sort"`
+	ParentId    *int   `json:"parentId"`
 	GroupType   string `json:"groupType"`
 	IsPrivate   *bool  `json:"isPrivate"`
 }
@@ -218,6 +219,14 @@ func (a *ItemIconGroup) Edit(c *gin.Context) {
 			updated.IsPrivate = *req.IsPrivate
 			updateMap["is_private"] = *req.IsPrivate
 		}
+		if req.ParentId != nil {
+			if code := validateGroupParent(global.Db, userInfo.ID, req.ID, *req.ParentId, updated.GroupType); code != errCodeNone {
+				apiReturn.ErrorByCode(c, code)
+				return
+			}
+			updated.ParentId = *req.ParentId
+			updateMap["parent_id"] = *req.ParentId
+		}
 		if err := global.Db.Model(&models.ItemIconGroup{}).
 			Where("id=? AND user_id=?", req.ID, userInfo.ID).
 			Updates(updateMap).Error; err != nil {
@@ -228,12 +237,32 @@ func (a *ItemIconGroup) Edit(c *gin.Context) {
 		return
 	}
 
+	parentID := 0
+	if req.ParentId != nil {
+		parentID = *req.ParentId
+	}
+
+	createdType := normalizeGroupType(rawGroupType)
+	if parentID > 0 && strings.TrimSpace(rawGroupType) == "" {
+		// 未显式指定分类时，跟随上级目录的分类
+		var parentNode models.ItemIconGroup
+		if err := global.Db.Select("id", "group_type").Where("id=? AND user_id=?", uint(parentID), userInfo.ID).First(&parentNode).Error; err == nil {
+			createdType = normalizeGroupType(parentNode.GroupType)
+		}
+	}
+
+	if code := validateGroupParent(global.Db, userInfo.ID, 0, parentID, createdType); code != errCodeNone {
+		apiReturn.ErrorByCode(c, code)
+		return
+	}
+
 	created := models.ItemIconGroup{
 		Icon:        req.Icon,
 		Title:       req.Title,
 		Description: req.Description,
 		Sort:        req.Sort,
-		GroupType:   normalizeGroupType(rawGroupType),
+		ParentId:    parentID,
+		GroupType:   createdType,
 		IsPrivate:   req.IsPrivate != nil && *req.IsPrivate,
 		UserId:      userInfo.ID,
 	}
@@ -302,13 +331,22 @@ func (a *ItemIconGroup) Deletes(c *gin.Context) {
 	defer unlock()
 
 	txErr := global.Db.Transaction(func(tx *gorm.DB) error {
+		// 多层级目录：删除某个目录时连带删除其全部子目录与其中的条目
+		cascadeIds, err := collectGroupAndDescendantIds(tx, userInfo.ID, uniqueIds)
+		if err != nil {
+			return err
+		}
+		if len(cascadeIds) == 0 {
+			return nil
+		}
+
 		var totalCount int64
 		if err := tx.Model(&models.ItemIconGroup{}).Where("user_id=?", userInfo.ID).Count(&totalCount).Error; err != nil {
 			return err
 		}
 
 		var matchCount int64
-		if err := tx.Model(&models.ItemIconGroup{}).Where("user_id=? AND id in ?", userInfo.ID, uniqueIds).Count(&matchCount).Error; err != nil {
+		if err := tx.Model(&models.ItemIconGroup{}).Where("user_id=? AND id in ?", userInfo.ID, cascadeIds).Count(&matchCount).Error; err != nil {
 			return err
 		}
 
@@ -317,11 +355,11 @@ func (a *ItemIconGroup) Deletes(c *gin.Context) {
 		}
 
 		mitemIcon := models.ItemIcon{}
-		if err := tx.Delete(&models.ItemIconGroup{}, "id in ? AND user_id=?", uniqueIds, userInfo.ID).Error; err != nil {
+		if err := tx.Delete(&models.ItemIconGroup{}, "id in ? AND user_id=?", cascadeIds, userInfo.ID).Error; err != nil {
 			return err
 		}
 
-		if err := mitemIcon.DeleteByItemIconGroupIds(tx, userInfo.ID, uniqueIds); err != nil {
+		if err := mitemIcon.DeleteByItemIconGroupIds(tx, userInfo.ID, cascadeIds); err != nil {
 			return err
 		}
 
