@@ -295,6 +295,8 @@ const brandTitleInputRef = ref<HTMLInputElement | null>(null)
 let suppressBrandBlurCommit = false
 const collapsedGroupMap = ref<Record<number, boolean>>(loadCollapsedGroupMap())
 const expandedFolderMap = ref<Record<number, boolean>>(loadExpandedFolderMap())
+/** 搜索/筛选态下自动展开的命中路径（仅当前视图生效，不落本地存储） */
+const searchAutoExpandedIds = ref<Set<number>>(new Set())
 
 // ---- 多层级目录 ----
 const childGroupsMap = computed(() => {
@@ -357,14 +359,20 @@ function childGroupsOf(groupId?: number): FolderGroupData[] {
 function folderGroupItems(groupId?: number): Panel.ItemInfo[] {
   if (!groupId)
     return []
-  const group = items.value.find(g => Number(g.id) === groupId)
-  return group?.items || []
+  // 搜索/筛选态下只展示命中的条目，与所属目录区块保持一致
+  const source = isFilteredView.value ? filterItems.value : items.value
+  const group = source.find(g => Number(g.id) === groupId)
+  if (group)
+    return group.items || []
+  if (isFilteredView.value)
+    return []
+  return items.value.find(g => Number(g.id) === groupId)?.items || []
 }
 
 function isFolderExpanded(groupId?: number): boolean {
   if (!groupId)
     return false
-  return Boolean(expandedFolderMap.value[groupId])
+  return Boolean(expandedFolderMap.value[groupId]) || searchAutoExpandedIds.value.has(groupId)
 }
 
 function setFolderExpanded(groupId: number, expanded: boolean) {
@@ -378,7 +386,14 @@ function setFolderExpanded(groupId: number, expanded: boolean) {
 }
 
 function toggleFolderExpanded(groupId: number) {
-  setFolderExpanded(groupId, !isFolderExpanded(groupId))
+  const nextExpanded = !isFolderExpanded(groupId)
+  // 搜索态自动展开的目录，点击后应能收起：先清掉自动展开标记
+  if (searchAutoExpandedIds.value.has(groupId)) {
+    const nextAuto = new Set(searchAutoExpandedIds.value)
+    nextAuto.delete(groupId)
+    searchAutoExpandedIds.value = nextAuto
+  }
+  setFolderExpanded(groupId, nextExpanded)
 }
 
 /** 搜索态下目录的祖先路径（含自身），用于内嵌区顶部面包屑 */
@@ -1753,11 +1768,11 @@ function refreshFilteredView() {
 
   if (!searchActive && !slotFilterActive) {
     filterItems.value = items.value
+    searchAutoExpandedIds.value = new Set()
     return
   }
 
-  const filtered: ItemGroup[] = []
-  for (const group of items.value) {
+  const matchGroupItems = (group: ItemGroup): Panel.ItemInfo[] => {
     let matched = group.items || []
     if (slotFilterActive)
       matched = matched.filter(item => itemHasLinkSlot(item, targetSlot))
@@ -1771,10 +1786,53 @@ function refreshFilteredView() {
           || (item.note || '').toLowerCase().includes(keyword)
       })
     }
+    return matched
+  }
+
+  const matchedByGroup = new Map<number, Panel.ItemInfo[]>()
+  for (const group of items.value) {
+    const id = Number(group.id)
+    if (!id)
+      continue
+    const matched = matchGroupItems(group)
     if (matched.length > 0)
-      filtered.push({ ...group, items: matched })
+      matchedByGroup.set(id, matched)
+  }
+
+  // 多层级目录：子目录命中时逐级上溯保留祖级目录，保证命中内容仍嵌在原目录层级里
+  const includedIds = new Set<number>()
+  for (const group of items.value) {
+    const id = Number(group.id)
+    if (!id || !matchedByGroup.has(id))
+      continue
+    includedIds.add(id)
+    let cursor = Number(group.parentId || 0)
+    let guard = 0
+    while (cursor && guard < 8) {
+      guard++
+      includedIds.add(cursor)
+      const parent = items.value.find(g => Number(g.id) === cursor)
+      cursor = parent ? Number(parent.parentId || 0) : 0
+    }
+  }
+
+  const filtered: ItemGroup[] = []
+  for (const group of items.value) {
+    const id = Number(group.id)
+    if (!id || !includedIds.has(id))
+      continue
+    filtered.push({ ...group, items: matchedByGroup.get(id) || [] })
   }
   filterItems.value = filtered
+
+  // 搜索态自动展开命中路径（只影响当前视图，不写入本地折叠记忆）
+  const autoExpand = new Set<number>()
+  for (const id of includedIds) {
+    const group = items.value.find(g => Number(g.id) === id)
+    if (group && Number(group.parentId || 0) !== 0)
+      autoExpand.add(id)
+  }
+  searchAutoExpandedIds.value = autoExpand
 }
 
 function handleEditSuccess(item: Panel.ItemInfo) {
@@ -3678,7 +3736,7 @@ onUnmounted(() => {
                       </VueDraggable>
 
                       <button
-                        v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging"
+                        v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging && !isFilteredView"
                         type="button"
                         class="sp-empty-add-row mt-2"
                         :title="$t('common.add')"
@@ -3769,7 +3827,7 @@ onUnmounted(() => {
                         </VueDraggable>
 
                         <button
-                          v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging"
+                          v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging && !isFilteredView"
                           type="button"
                           class="sp-empty-add-card"
                           @click="handleAddItem(itemGroup.id)"
@@ -3842,7 +3900,7 @@ onUnmounted(() => {
                         </VueDraggable>
 
                         <button
-                          v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging"
+                          v-if="itemGroup.items.length === 0 && isLoggedIn && !isDragging && !isFilteredView"
                           type="button"
                           class="sp-empty-add-tile"
                           :title="t('common.add')"

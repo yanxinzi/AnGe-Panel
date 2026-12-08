@@ -52,6 +52,8 @@ export interface IconGroup {
   groupType?: 'website' | 'webpage'
   isPrivate?: boolean
   children: Icon[]
+  /** 多层级目录：子目录（递归） */
+  groups?: IconGroup[]
 }
 
 interface ExportJsonResult {

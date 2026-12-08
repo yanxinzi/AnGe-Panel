@@ -62,6 +62,8 @@ export interface ImportOverwriteGroupPayload {
   isPrivate?: boolean
   sort?: number
   items: Panel.ItemInfo[]
+  /** 多层级目录：子目录（递归） */
+  groups?: ImportOverwriteGroupPayload[]
 }
 
 export interface ImportGroupResult {
@@ -77,10 +79,10 @@ export function importOverwrite<T = ImportGroupResult>(groups: ImportOverwriteGr
   })
 }
 
-export function importAppend<T = ImportGroupResult>(groups: ImportOverwriteGroupPayload[]) {
+export function importAppend<T = ImportGroupResult>(groups: ImportOverwriteGroupPayload[], dedupMode?: 'domain' | 'url') {
   return post<T>({
     url: '/panel/itemIcon/importAppend',
-    data: { groups },
+    data: dedupMode ? { groups, dedupMode } : { groups },
   })
 }
 

@@ -59,6 +59,8 @@ var (
 type preparedImportGroup struct {
 	group models.ItemIconGroup
 	items []models.ItemIcon
+	// 多层级目录：子目录（递归）
+	childGroups []preparedImportGroup
 }
 
 type backupUserConfig struct {
@@ -96,6 +98,8 @@ type backupExportGroup struct {
 	GroupType   string             `json:"groupType"`
 	IsPrivate   bool               `json:"isPrivate"`
 	Children    []backupExportItem `json:"children"`
+	// 多层级目录：子目录（递归）
+	Groups []backupExportGroup `json:"groups,omitempty"`
 }
 
 type backupManifest struct {
@@ -379,12 +383,21 @@ func rewriteLocalAssetURL(raw string, rewriteMap map[string]string) string {
 	return raw
 }
 
-// prepareImportGroups 校验并规范化导入分组与条目，确保原分组顺序、名称、条目顺序与安全约束全部满足。
+// countImportGroupsTree 统计导入分组总数（含多层级子目录），用于总量上限校验。
+func countImportGroupsTree(groups []importOverwriteGroup) int {
+	total := len(groups)
+	for i := range groups {
+		total += countImportGroupsTree(groups[i].Groups)
+	}
+	return total
+}
+
+// prepareImportGroups 校验并规范化导入分组（支持多层级子目录）与条目，确保原分组顺序、名称、条目顺序与安全约束全部满足。
 func prepareImportGroups(userID uint, rawGroups []importOverwriteGroup, urlRewriteMap map[string]string) ([]preparedImportGroup, int, error) {
 	if len(rawGroups) == 0 {
 		return nil, 0, errors.New("Import groups cannot be empty")
 	}
-	if len(rawGroups) > maxOverwriteGroups {
+	if countImportGroupsTree(rawGroups) > maxOverwriteGroups {
 		return nil, 0, fmt.Errorf("Too many groups (max %d)", maxOverwriteGroups)
 	}
 
@@ -429,105 +442,129 @@ func prepareImportGroups(userID uint, rawGroups []importOverwriteGroup, urlRewri
 
 	prepared := make([]preparedImportGroup, 0, len(ordered))
 	totalItems := 0
-	for gi, entry := range ordered {
-		g := entry.raw
-		title := truncateRunes(strings.TrimSpace(g.Title), maxGroupTitleRunes)
-		if title == "" {
-			return nil, 0, fmt.Errorf("Group #%d title is empty", gi+1)
+	for _, entry := range ordered {
+		node, err := prepareImportGroupTree(userID, entry.raw, entry.gt, entry.origSort, 1, urlRewriteMap, &totalItems)
+		if err != nil {
+			return nil, 0, err
 		}
-		grp := models.ItemIconGroup{
-			Title:       title,
-			Icon:        truncateRunes(strings.TrimSpace(g.Icon), 200),
-			Description: truncateRunes(strings.TrimSpace(g.Description), 500),
-			Sort:        entry.origSort,
-			GroupType:   entry.gt,
-			IsPrivate:   g.IsPrivate || g.PublicVisitHide,
-			UserId:      userID,
-		}
-		if grp.Icon == "" {
-			grp.Icon = "lucide:folder"
-		}
-
-		rawChildren := g.Items
-		if len(rawChildren) == 0 {
-			rawChildren = g.Children
-		}
-
-		type indexedChild struct {
-			item     models.ItemIcon
-			origSort int
-			origIdx  int
-		}
-		childList := make([]indexedChild, 0, len(rawChildren))
-		for ii, ch := range rawChildren {
-			s := ch.Sort
-			if s <= 0 {
-				s = 99999
-			}
-			childList = append(childList, indexedChild{item: ch, origSort: s, origIdx: ii})
-		}
-		sort.SliceStable(childList, func(i, j int) bool {
-			if childList[i].origSort != childList[j].origSort {
-				return childList[i].origSort < childList[j].origSort
-			}
-			return childList[i].origIdx < childList[j].origIdx
-		})
-
-		items := make([]models.ItemIcon, 0, len(childList))
-		for ii, ce := range childList {
-			child := ce.item
-			totalItems++
-			if totalItems > maxOverwriteTotalItems {
-				return nil, 0, fmt.Errorf("Too many total items (max %d)", maxOverwriteTotalItems)
-			}
-			cleanURL, okURL := sanitizeNavigationURL(child.Url)
-			cleanLanURL, okLan := sanitizeNavigationURL(child.LanUrl)
-			if !okURL || !okLan {
-				return nil, 0, fmt.Errorf("Group %q item #%d has invalid URL scheme", title, ii+1)
-			}
-			child.Icon.NormalizeForSave()
-			if len(urlRewriteMap) > 0 && child.Icon.Src != "" {
-				child.Icon.Src = rewriteLocalAssetURL(child.Icon.Src, urlRewriteMap)
-			}
-			if child.Icon.ItemType == 3 && !isSafeIconSrc(child.Icon.Src) {
-				child.Icon.Src = ""
-			}
-			item := models.ItemIcon{
-				Title:       truncateRunes(strings.TrimSpace(child.Title), 200),
-				Url:         cleanURL,
-				UrlTitle:    truncateRunes(strings.TrimSpace(child.UrlTitle), maxUrlTitleRunes),
-				LanUrl:      cleanLanURL,
-				ExtraLinks:  child.ExtraLinks,
-				Description: truncateRunes(strings.TrimSpace(child.Description), 1000),
-				Note:        truncateRunes(child.Note, maxItemNoteRunes),
-				OpenMethod:  child.OpenMethod,
-				Sort:        ii + 1,
-				Pinned:      child.Pinned,
-				Icon:        child.Icon,
-				UserId:      userID,
-			}
-			if item.OpenMethod != 1 && item.OpenMethod != 2 && item.OpenMethod != 3 {
-				item.OpenMethod = 2
-			}
-			if len(item.ExtraLinks) == 0 && strings.TrimSpace(item.LanUrl) != "" {
-				item.ExtraLinks = nil
-			}
-			if err := normalizeAndSerializeExtraLinks(&item); err != nil {
-				return nil, 0, fmt.Errorf("Group %q item #%d: %v", title, ii+1, err)
-			}
-			iconBytes, err := json.Marshal(item.Icon)
-			if err != nil || len(iconBytes) > maxIconConfigJSONBytes {
-				return nil, 0, fmt.Errorf("Group %q item #%d has invalid icon config", title, ii+1)
-			}
-			if !isSafeIconSrc(item.Icon.Src) {
-				return nil, 0, fmt.Errorf("Group %q item #%d has invalid icon src", title, ii+1)
-			}
-			item.IconJson = string(iconBytes)
-			items = append(items, item)
-		}
-		prepared = append(prepared, preparedImportGroup{group: grp, items: items})
+		prepared = append(prepared, node)
 	}
 	return prepared, totalItems, nil
+}
+
+// prepareImportGroupTree 递归校验并规范化单个分组及其子目录与条目；depth 从 1 开始，最多 maxGroupNestDepth 层。
+func prepareImportGroupTree(userID uint, raw importOverwriteGroup, groupType string, sortValue int, depth int, urlRewriteMap map[string]string, totalItems *int) (preparedImportGroup, error) {
+	if depth > maxGroupNestDepth {
+		return preparedImportGroup{}, fmt.Errorf("Directory nesting exceeds the limit (%d levels)", maxGroupNestDepth)
+	}
+	gt := normalizeGroupType(groupType)
+
+	title := truncateRunes(strings.TrimSpace(raw.Title), maxGroupTitleRunes)
+	if title == "" {
+		return preparedImportGroup{}, errors.New("Group title is empty")
+	}
+	grp := models.ItemIconGroup{
+		Title:       title,
+		Icon:        truncateRunes(strings.TrimSpace(raw.Icon), 200),
+		Description: truncateRunes(strings.TrimSpace(raw.Description), 500),
+		Sort:        sortValue,
+		GroupType:   gt,
+		IsPrivate:   raw.IsPrivate || raw.PublicVisitHide,
+		UserId:      userID,
+	}
+	if grp.Icon == "" {
+		grp.Icon = "lucide:folder"
+	}
+
+	rawChildren := raw.Items
+	if len(rawChildren) == 0 {
+		rawChildren = raw.Children
+	}
+
+	type indexedChild struct {
+		item     models.ItemIcon
+		origSort int
+		origIdx  int
+	}
+	childList := make([]indexedChild, 0, len(rawChildren))
+	for ii, ch := range rawChildren {
+		s := ch.Sort
+		if s <= 0 {
+			s = 99999
+		}
+		childList = append(childList, indexedChild{item: ch, origSort: s, origIdx: ii})
+	}
+	sort.SliceStable(childList, func(i, j int) bool {
+		if childList[i].origSort != childList[j].origSort {
+			return childList[i].origSort < childList[j].origSort
+		}
+		return childList[i].origIdx < childList[j].origIdx
+	})
+
+	items := make([]models.ItemIcon, 0, len(childList))
+	for ii, ce := range childList {
+		child := ce.item
+		*totalItems++
+		if *totalItems > maxOverwriteTotalItems {
+			return preparedImportGroup{}, fmt.Errorf("Too many total items (max %d)", maxOverwriteTotalItems)
+		}
+		cleanURL, okURL := sanitizeNavigationURL(child.Url)
+		cleanLanURL, okLan := sanitizeNavigationURL(child.LanUrl)
+		if !okURL || !okLan {
+			return preparedImportGroup{}, fmt.Errorf("Group %q item #%d has invalid URL scheme", title, ii+1)
+		}
+		child.Icon.NormalizeForSave()
+		if len(urlRewriteMap) > 0 && child.Icon.Src != "" {
+			child.Icon.Src = rewriteLocalAssetURL(child.Icon.Src, urlRewriteMap)
+		}
+		if child.Icon.ItemType == 3 && !isSafeIconSrc(child.Icon.Src) {
+			child.Icon.Src = ""
+		}
+		item := models.ItemIcon{
+			Title:       truncateRunes(strings.TrimSpace(child.Title), 200),
+			Url:         cleanURL,
+			UrlTitle:    truncateRunes(strings.TrimSpace(child.UrlTitle), maxUrlTitleRunes),
+			LanUrl:      cleanLanURL,
+			ExtraLinks:  child.ExtraLinks,
+			Description: truncateRunes(strings.TrimSpace(child.Description), 1000),
+			Note:        truncateRunes(child.Note, maxItemNoteRunes),
+			OpenMethod:  child.OpenMethod,
+			Sort:        ii + 1,
+			Pinned:      child.Pinned,
+			Icon:        child.Icon,
+			UserId:      userID,
+		}
+		if item.OpenMethod != 1 && item.OpenMethod != 2 && item.OpenMethod != 3 {
+			item.OpenMethod = 2
+		}
+		if len(item.ExtraLinks) == 0 && strings.TrimSpace(item.LanUrl) != "" {
+			item.ExtraLinks = nil
+		}
+		if err := normalizeAndSerializeExtraLinks(&item); err != nil {
+			return preparedImportGroup{}, fmt.Errorf("Group %q item #%d: %v", title, ii+1, err)
+		}
+		iconBytes, err := json.Marshal(item.Icon)
+		if err != nil || len(iconBytes) > maxIconConfigJSONBytes {
+			return preparedImportGroup{}, fmt.Errorf("Group %q item #%d has invalid icon config", title, ii+1)
+		}
+		if !isSafeIconSrc(item.Icon.Src) {
+			return preparedImportGroup{}, fmt.Errorf("Group %q item #%d has invalid icon src", title, ii+1)
+		}
+		item.IconJson = string(iconBytes)
+		items = append(items, item)
+	}
+
+	// 多层级目录：子目录跟随父目录分类，排序在父目录内独立递增
+	childGroups := make([]preparedImportGroup, 0, len(raw.Groups))
+	for ci := range raw.Groups {
+		sub, err := prepareImportGroupTree(userID, raw.Groups[ci], gt, ci+1, depth+1, urlRewriteMap, totalItems)
+		if err != nil {
+			return preparedImportGroup{}, err
+		}
+		childGroups = append(childGroups, sub)
+	}
+
+	return preparedImportGroup{group: grp, items: items, childGroups: childGroups}, nil
 }
 
 type importSaveStats struct {
@@ -676,21 +713,9 @@ func savePreparedGroupsInTx(tx *gorm.DB, userID uint, mode string, dedupMode str
 			return stats, err
 		}
 		for i := range prepared {
-			if err := tx.Create(&prepared[i].group).Error; err != nil {
+			if err := createPreparedGroupTree(tx, &prepared[i], 0, &stats); err != nil {
 				return stats, err
 			}
-			stats.Groups++
-			if len(prepared[i].items) == 0 {
-				continue
-			}
-			gid := int(prepared[i].group.ID)
-			for j := range prepared[i].items {
-				prepared[i].items[j].ItemIconGroupId = gid
-			}
-			if err := insertItemsInSafeBatches(tx, prepared[i].items); err != nil {
-				return stats, err
-			}
-			stats.Items += len(prepared[i].items)
 		}
 		return stats, nil
 	}
@@ -724,7 +749,7 @@ func savePreparedGroupsInTx(tx *gorm.DB, userID uint, mode string, dedupMode str
 		if g.Sort > maxSortByType[gt] {
 			maxSortByType[gt] = g.Sort
 		}
-		gKey := gt + "\x00" + strings.ToLower(strings.TrimSpace(g.Title))
+		gKey := gt + "\x00" + importGroupParentKey(g.ParentId) + "\x00" + strings.ToLower(strings.TrimSpace(g.Title))
 		if _, exists := existingGroupByKey[gKey]; !exists {
 			existingGroupByKey[gKey] = &existingGroupEntry{
 				id:          g.ID,
@@ -779,8 +804,21 @@ func savePreparedGroupsInTx(tx *gorm.DB, userID uint, mode string, dedupMode str
 	}
 	touchedGroupIDs := make(map[uint]struct{})
 
-	for i := range prepared {
-		gt := prepared[i].group.GroupType
+	// 多层级目录：分组按「父目录 + 分类 + 同名」复用，排序在所属父目录内递增
+	maxSortByParent := make(map[uint]int)
+	for _, g := range existingGroups {
+		parentKey := uint(0)
+		if g.ParentId > 0 {
+			parentKey = uint(g.ParentId)
+		}
+		if g.Sort > maxSortByParent[parentKey] {
+			maxSortByParent[parentKey] = g.Sort
+		}
+	}
+
+	var appendNode func(node *preparedImportGroup, parentId uint) error
+	appendNode = func(node *preparedImportGroup, parentId uint) error {
+		gt := node.group.GroupType
 		if gt != "webpage" {
 			gt = "website"
 		}
@@ -795,7 +833,7 @@ func savePreparedGroupsInTx(tx *gorm.DB, userID uint, mode string, dedupMode str
 		seenDomains := seenDomainsByType[gt]
 		seenURLs := seenURLsByType[gt]
 
-		origItems := prepared[i].items
+		origItems := node.items
 		kept := make([]models.ItemIcon, 0, len(origItems))
 		for j := range origItems {
 			dk := extractItemDomainKey(origItems[j].Url)
@@ -824,58 +862,111 @@ func savePreparedGroupsInTx(tx *gorm.DB, userID uint, mode string, dedupMode str
 			kept = append(kept, origItems[j])
 		}
 
-		// 原分组含项目但全部因重复被跳过时，不创建空分组
-		if len(origItems) > 0 && len(kept) == 0 {
-			continue
+		// 原分组含项目但全部因重复被跳过、且没有子目录时，不创建空分组
+		if len(origItems) > 0 && len(kept) == 0 && len(node.childGroups) == 0 {
+			return nil
 		}
 
-		gKey := gt + "\x00" + strings.ToLower(strings.TrimSpace(prepared[i].group.Title))
+		gKey := gt + "\x00" + importGroupParentKey(int(parentId)) + "\x00" + strings.ToLower(strings.TrimSpace(node.group.Title))
 		if existing, ok := existingGroupByKey[gKey]; ok {
-			if len(kept) == 0 {
-				continue
+			groupID := existing.id
+			if len(kept) > 0 {
+				for j := range kept {
+					existing.maxItemSort++
+					kept[j].ItemIconGroupId = int(groupID)
+					kept[j].Sort = existing.maxItemSort
+				}
+				if err := insertItemsInSafeBatches(tx, kept); err != nil {
+					return err
+				}
+				stats.Items += len(kept)
+				touchedGroupIDs[groupID] = struct{}{}
 			}
-			gid := int(existing.id)
+			for ci := range node.childGroups {
+				if err := appendNode(&node.childGroups[ci], groupID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		if parentId == 0 {
+			offsetByType[gt]++
+			node.group.Sort = maxSortByType[gt] + offsetByType[gt]
+		} else {
+			maxSortByParent[parentId]++
+			node.group.Sort = maxSortByParent[parentId]
+		}
+		node.group.ParentId = int(parentId)
+		if err := tx.Create(&node.group).Error; err != nil {
+			return err
+		}
+		groupID := node.group.ID
+		entry := &existingGroupEntry{id: groupID, maxItemSort: 0}
+		existingGroupByKey[gKey] = entry
+		touchedGroupIDs[groupID] = struct{}{}
+
+		if len(kept) > 0 {
 			for j := range kept {
-				existing.maxItemSort++
-				kept[j].ItemIconGroupId = gid
-				kept[j].Sort = existing.maxItemSort
+				entry.maxItemSort++
+				kept[j].ItemIconGroupId = int(groupID)
+				kept[j].Sort = entry.maxItemSort
 			}
 			if err := insertItemsInSafeBatches(tx, kept); err != nil {
-				return stats, err
+				return err
 			}
 			stats.Items += len(kept)
-			touchedGroupIDs[existing.id] = struct{}{}
-			continue
 		}
 
-		offsetByType[gt]++
-		prepared[i].group.Sort = maxSortByType[gt] + offsetByType[gt]
-		if err := tx.Create(&prepared[i].group).Error; err != nil {
-			return stats, err
+		for ci := range node.childGroups {
+			if err := appendNode(&node.childGroups[ci], groupID); err != nil {
+				return err
+			}
 		}
-		entry := &existingGroupEntry{
-			id:          prepared[i].group.ID,
-			maxItemSort: 0,
-		}
-		existingGroupByKey[gKey] = entry
-		touchedGroupIDs[prepared[i].group.ID] = struct{}{}
-
-		if len(kept) == 0 {
-			continue
-		}
-		gid := int(prepared[i].group.ID)
-		for j := range kept {
-			entry.maxItemSort++
-			kept[j].ItemIconGroupId = gid
-			kept[j].Sort = entry.maxItemSort
-		}
-		if err := insertItemsInSafeBatches(tx, kept); err != nil {
-			return stats, err
-		}
-		stats.Items += len(kept)
+		return nil
 	}
+
+	for i := range prepared {
+		if err := appendNode(&prepared[i], 0); err != nil {
+			return stats, err
+		}
+	}
+
 	stats.Groups = len(touchedGroupIDs)
 	return stats, nil
+}
+
+// importGroupParentKey 生成分组键里的父目录维度：顶级目录为空串，子目录使用父目录 ID。
+func importGroupParentKey(parentId int) string {
+	if parentId <= 0 {
+		return ""
+	}
+	return "#" + fmt.Sprintf("%d", parentId)
+}
+
+// createPreparedGroupTree 递归创建分组及其子目录与条目（覆盖导入模式）。
+func createPreparedGroupTree(tx *gorm.DB, node *preparedImportGroup, parentId uint, stats *importSaveStats) error {
+	node.group.ParentId = int(parentId)
+	if err := tx.Create(&node.group).Error; err != nil {
+		return err
+	}
+	stats.Groups++
+	gid := int(node.group.ID)
+	if len(node.items) > 0 {
+		for j := range node.items {
+			node.items[j].ItemIconGroupId = gid
+		}
+		if err := insertItemsInSafeBatches(tx, node.items); err != nil {
+			return err
+		}
+		stats.Items += len(node.items)
+	}
+	for ci := range node.childGroups {
+		if err := createPreparedGroupTree(tx, &node.childGroups[ci], node.group.ID, stats); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ImportAppend 在单一事务内原子执行追加导入：先全量校验所有分组与条目合法性，再按分类隔离执行去重（支持显式 dedupMode=domain|url，默认网站导航按域名、网页收藏按链接），并将新项目按原分组顺序追加写入。
@@ -978,7 +1069,14 @@ func (a *ItemIcon) ExportBackupZip(c *gin.Context) {
 			itemsByGroup[it.ItemIconGroupId] = append(itemsByGroup[it.ItemIconGroupId], it)
 		}
 
-		for gi, g := range groups {
+		// 多层级目录：按 parentId 建立映射，顶层目录进 icons，子目录递归挂到父目录下
+		childrenByParent := make(map[int][]models.ItemIconGroup)
+		for _, g := range groups {
+			childrenByParent[g.ParentId] = append(childrenByParent[g.ParentId], g)
+		}
+
+		var buildExportGroup func(g models.ItemIconGroup, sortValue int) backupExportGroup
+		buildExportGroup = func(g models.ItemIconGroup, sortValue int) backupExportGroup {
 			rawChildren := itemsByGroup[int(g.ID)]
 			children := make([]backupExportItem, 0, len(rawChildren))
 			for ii, it := range rawChildren {
@@ -1007,15 +1105,30 @@ func (a *ItemIcon) ExportBackupZip(c *gin.Context) {
 					Pinned:      it.Pinned,
 				})
 			}
-			exportGroups = append(exportGroups, backupExportGroup{
+
+			subGroups := make([]backupExportGroup, 0, len(childrenByParent[int(g.ID)]))
+			for si, sg := range childrenByParent[int(g.ID)] {
+				subGroups = append(subGroups, buildExportGroup(sg, si+1))
+			}
+
+			return backupExportGroup{
 				Title:       g.Title,
 				Icon:        g.Icon,
 				Description: g.Description,
-				Sort:        gi + 1,
+				Sort:        sortValue,
 				GroupType:   gt,
 				IsPrivate:   g.IsPrivate,
 				Children:    children,
-			})
+				Groups:      subGroups,
+			}
+		}
+
+		for gi, g := range groups {
+			if g.ParentId != 0 {
+				// 子目录已随父目录递归导出
+				continue
+			}
+			exportGroups = append(exportGroups, buildExportGroup(g, gi+1))
 		}
 	}
 

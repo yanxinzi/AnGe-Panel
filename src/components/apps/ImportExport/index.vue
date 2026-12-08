@@ -60,19 +60,25 @@ function buildImportGroupsPayloadFromList(groups: IconGroup[] | undefined, overr
   if (!groups || groups.length === 0)
     return null
 
-  for (let i = 0; i < groups.length; i++) {
-    if (!(groups[i]?.title || '').trim())
+  function buildNode(element: IconGroup, index: number, inheritedGroupType?: 'website' | 'webpage'): ImportOverwriteGroupPayload | null {
+    const title = (element.title || '').trim()
+    if (!title)
       return null
-  }
-
-  return groups.map((element, gIdx) => {
-    const resolvedGroupType = overrideGroupType || element.groupType || 'website'
     const defaultIcon = 'lucide:folder'
+    const resolvedGroupType = inheritedGroupType || overrideGroupType || element.groupType || 'website'
+    const subGroups: ImportOverwriteGroupPayload[] = []
+    const rawSubGroups = element.groups || []
+    for (let si = 0; si < rawSubGroups.length; si++) {
+      const sub = buildNode(rawSubGroups[si], si, resolvedGroupType as 'website' | 'webpage')
+      if (!sub)
+        return null
+      subGroups.push(sub)
+    }
     return {
-      title: (element.title || '').trim(),
+      title,
       icon: overrideGroupType ? defaultIcon : ((element.icon || '').trim() || defaultIcon),
       description: (element.description || '').trim(),
-      sort: (typeof element.sort === 'number' && element.sort > 0) ? element.sort : gIdx + 1,
+      sort: (typeof element.sort === 'number' && element.sort > 0) ? element.sort : index + 1,
       groupType: resolvedGroupType,
       isPrivate: Boolean(element.isPrivate),
       items: Array.isArray(element.children)
@@ -90,19 +96,29 @@ function buildImportGroupsPayloadFromList(groups: IconGroup[] | undefined, overr
           pinned: !!(iconElement as unknown as { pinned?: boolean }).pinned,
         }))
         : [],
+      groups: subGroups,
     }
-  })
+  }
+
+  const payload: ImportOverwriteGroupPayload[] = []
+  for (let i = 0; i < groups.length; i++) {
+    const node = buildNode(groups[i], i)
+    if (!node)
+      return null
+    payload.push(node)
+  }
+  return payload
 }
 
-async function submitGroupsImport(payload: ImportOverwriteGroupPayload[] | null): Promise<{ errMsg: string | null; stats?: ImportGroupResult }> {
+async function submitGroupsImport(payload: ImportOverwriteGroupPayload[] | null, dedupMode?: 'domain' | 'url'): Promise<{ errMsg: string | null; stats?: ImportGroupResult }> {
   if (!payload)
     return { errMsg: t('apps.exportImport.errorConfigFileFormat') }
 
   try {
-    // 覆盖与追加均走后端单事务原子接口：覆盖完整替换，追加按完整域名跳过已有站点并合并同名分组
+    // 覆盖与追加均走后端单事务原子接口：覆盖完整替换，追加按去重策略跳过已有站点并合并同名分组
     const res = importMode.value === 'overwrite'
       ? await importOverwrite<ImportGroupResult>(payload)
-      : await importAppend<ImportGroupResult>(payload)
+      : await importAppend<ImportGroupResult>(payload, dedupMode)
     if (res.code !== 0)
       return { errMsg: res.msg || t('common.failed') }
     return { errMsg: null, stats: res.data }
@@ -358,7 +374,8 @@ async function handleStartImport() {
         return
       }
       const payload = buildImportGroupsPayloadFromList(parsed.groups, bookmarkTargetType.value)
-      const { errMsg, stats } = await submitGroupsImport(payload)
+      // 书签导入按完整链接去重：同域名不同页面保留，保证多层级目录里的同站点条目不被吃掉
+      const { errMsg, stats } = await submitGroupsImport(payload, 'url')
       if (errMsg !== null) {
         ms.error(`${t('common.failed')}: ${errMsg}`)
         return
@@ -584,7 +601,7 @@ async function handleStartImport() {
         <SvgIcon icon="lucide:file-text" class="text-[15px] shrink-0" />
         <span class="truncate">{{ pendingBookmarkFileName }}</span>
         <span class="shrink-0 opacity-80">
-          {{ $t('apps.exportImport.bookmarkPreviewCount', { groups: pendingBookmarkResult.groups.length, items: pendingBookmarkResult.totalItems }) }}
+          {{ $t('apps.exportImport.bookmarkPreviewCount', { groups: pendingBookmarkResult.totalGroups, items: pendingBookmarkResult.totalItems }) }}
         </span>
       </div>
 

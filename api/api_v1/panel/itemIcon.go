@@ -756,15 +756,16 @@ func (a *ItemIcon) SaveSortBatch(c *gin.Context) {
 }
 
 type importOverwriteGroup struct {
-	Title           string            `json:"title"`
-	Icon            string            `json:"icon"`
-	Description     string            `json:"description"`
-	Sort            int               `json:"sort"`
-	GroupType       string            `json:"groupType"`
-	IsPrivate       bool              `json:"isPrivate"`
-	PublicVisitHide bool              `json:"publicVisitHide"`
-	Items           []models.ItemIcon `json:"items"`
-	Children        []models.ItemIcon `json:"children"`
+	Title           string                 `json:"title"`
+	Icon            string                 `json:"icon"`
+	Description     string                 `json:"description"`
+	Sort            int                    `json:"sort"`
+	GroupType       string                 `json:"groupType"`
+	IsPrivate       bool                   `json:"isPrivate"`
+	PublicVisitHide bool                   `json:"publicVisitHide"`
+	Items           []models.ItemIcon      `json:"items"`
+	Children        []models.ItemIcon      `json:"children"`
+	Groups          []importOverwriteGroup `json:"groups"` // 多层级目录：子目录（递归）
 }
 
 type importOverwriteReq struct {

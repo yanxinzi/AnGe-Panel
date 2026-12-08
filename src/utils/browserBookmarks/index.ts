@@ -8,9 +8,13 @@ export class BrowserBookmarkFormatError extends Error {
 }
 
 export interface BrowserBookmarkParseResult {
+  /** 顶层分组（子目录在 IconGroup.groups 内递归） */
   groups: IconGroup[]
+  /** 分组总数（含子目录） */
+  totalGroups: number
   totalItems: number
   skippedNonWebLinks: number
+  /** 同一目录内按完整链接去重所跳过的数量 */
   skippedDuplicateDomains: number
   sourceBrowser: 'safari' | 'chromium' | 'generic'
 }
@@ -23,6 +27,8 @@ export interface BrowserBookmarkParseOptions {
 
 const MAX_INLINE_ICON_DATA_URI_BYTES = 48 * 1024
 const SAFE_BITMAP_DATA_URI_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|avif);base64,[a-z0-9+/=]+$/i
+/** 书签目录保留的最大层数（与面板目录最大层数一致，更深的目录合并进最后一层） */
+const MAX_BOOKMARK_FOLDER_DEPTH = 3
 
 // 常见浏览器顶层容器目录（仅在其下方存在子文件夹时剥离前缀，直属书签仍保留该分组名）
 const ROOT_CONTAINER_NAMES = new Set([
@@ -143,7 +149,8 @@ function normalizeFolderSegment(raw: string, readingListTitle: string): string {
   return trimmed
 }
 
-function extractBookmarkDomainKey(safeUrl: string): string {
+/** 规范化完整链接作为「同一目录内去重」的键：统一 scheme/host 大小写、去默认端口与末尾斜杠，保留路径与查询串 */
+function extractBookmarkUrlKey(safeUrl: string): string {
   try {
     const parsed = new URL(safeUrl)
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
@@ -153,39 +160,71 @@ function extractBookmarkDomainKey(safeUrl: string): string {
     const isDefaultPort = !port
       || (parsed.protocol === 'http:' && port === '80')
       || (parsed.protocol === 'https:' && port === '443')
-    if (isDefaultPort)
-      return host
-    return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+    const authority = isDefaultPort ? host : (host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`)
+    let path = parsed.pathname.replace(/\/+$/, '')
+    if (path === '/')
+      path = ''
+    return `${parsed.protocol.toLowerCase()}//${authority}${path}${parsed.search}${parsed.hash}`
   }
   catch {
     return ''
   }
 }
 
-function resolveGroupTitle(folderPath: string[], options: BrowserBookmarkParseOptions): string {
+/** 书签目录树节点 */
+interface BookmarkFolderNode {
+  title: string
+  children: Icon[]
+  subFolders: Map<string, BookmarkFolderNode>
+  seenUrlKeys: Set<string>
+}
+
+function createFolderNode(title: string): BookmarkFolderNode {
+  return {
+    title,
+    children: [],
+    subFolders: new Map(),
+    seenUrlKeys: new Set(),
+  }
+}
+
+function ensureSubFolder(parent: BookmarkFolderNode, title: string): BookmarkFolderNode {
+  let node = parent.subFolders.get(title)
+  if (!node) {
+    node = createFolderNode(title)
+    parent.subFolders.set(title, node)
+  }
+  return node
+}
+
+/**
+ * 按原始文件夹路径解析出目标目录节点：
+ * 仅剥离浏览器顶层容器（书签栏／其他书签／移动设备…），其余层级原样保留为多层级目录，
+ * 超出最大层数的更深目录合并进最后一层。
+ */
+function resolveFolderNode(root: BookmarkFolderNode, folderPath: string[], options: BrowserBookmarkParseOptions): BookmarkFolderNode {
   const cleaned = folderPath
     .map(seg => normalizeFolderSegment(seg, options.readingListTitle))
     .filter(Boolean)
 
   if (cleaned.length === 0)
-    return options.defaultGroupTitle
+    return ensureSubFolder(root, options.defaultGroupTitle)
 
-  // 剥离浏览器顶层容器（如 书签栏 / 收藏夹栏 / 个人收藏 / Favorites）后，仅保留一级目录，二级及以下子目录全部合并至该一级目录
   let effective = cleaned
   while (effective.length > 1 && ROOT_CONTAINER_NAMES.has(effective[0].toLowerCase()))
     effective = effective.slice(1)
 
-  const firstLevel = (effective[0] || '').trim()
-  if (!firstLevel)
-    return options.defaultGroupTitle
-  return Array.from(firstLevel).slice(0, 50).join('')
+  let cursor = root
+  for (const segment of effective.slice(0, MAX_BOOKMARK_FOLDER_DEPTH)) {
+    const title = Array.from(segment.trim()).slice(0, 50).join('') || options.defaultGroupTitle
+    cursor = ensureSubFolder(cursor, title)
+  }
+  return cursor
 }
 
 function createGroupCollector(options: BrowserBookmarkParseOptions) {
   const groupType = options.groupType || 'website'
-  const groupOrder: string[] = []
-  const groupMap = new Map<string, Icon[]>()
-  const seenDomains = new Set<string>()
+  const root = createFolderNode('')
   let totalItems = 0
   let skippedNonWebLinks = 0
   let skippedDuplicateDomains = 0
@@ -197,25 +236,20 @@ function createGroupCollector(options: BrowserBookmarkParseOptions) {
         skippedNonWebLinks++
       return
     }
-    const domainKey = extractBookmarkDomainKey(safeUrl)
-    if (domainKey) {
-      if (seenDomains.has(domainKey)) {
+    const target = resolveFolderNode(root, folderPath, options)
+    // 同一目录内按完整链接去重：同域名不同页面保留，完全相同的链接合并
+    const urlKey = extractBookmarkUrlKey(safeUrl)
+    if (urlKey) {
+      if (target.seenUrlKeys.has(urlKey)) {
         skippedDuplicateDomains++
         return
       }
-      seenDomains.add(domainKey)
+      target.seenUrlKeys.add(urlKey)
     }
-    const groupTitle = resolveGroupTitle(folderPath, options)
     const title = Array.from(((rawTitle || '').trim() || extractFallbackTitle(safeUrl))).slice(0, 120).join('')
-    let list = groupMap.get(groupTitle)
-    if (!list) {
-      list = []
-      groupMap.set(groupTitle, list)
-      groupOrder.push(groupTitle)
-    }
-    list.push({
+    target.children.push({
       title,
-      sort: list.length + 1,
+      sort: target.children.length + 1,
       icon: buildBookmarkIcon(rawIcon, title, safeUrl),
       url: safeUrl,
       urlTitle: '',
@@ -228,24 +262,49 @@ function createGroupCollector(options: BrowserBookmarkParseOptions) {
     totalItems++
   }
 
+  function toIconGroup(node: BookmarkFolderNode, sortValue: number): IconGroup {
+    const subGroups: IconGroup[] = []
+    let subIndex = 0
+    for (const sub of node.subFolders.values()) {
+      subIndex++
+      subGroups.push(toIconGroup(sub, subIndex))
+    }
+    return {
+      title: node.title || options.defaultGroupTitle,
+      icon: 'lucide:folder',
+      description: '',
+      sort: sortValue,
+      groupType,
+      isPrivate: false,
+      children: node.children,
+      groups: subGroups,
+    }
+  }
+
+  function countGroups(node: BookmarkFolderNode): number {
+    let count = node.title ? 1 : 0
+    for (const sub of node.subFolders.values())
+      count += countGroups(sub)
+    return count
+  }
+
   function finalize(sourceBrowser: 'safari' | 'chromium' | 'generic'): BrowserBookmarkParseResult {
-    const groups: IconGroup[] = groupOrder
-      .map((title, idx) => ({
-        title,
-        icon: 'lucide:folder',
-        description: '',
-        sort: idx + 1,
-        groupType,
-        isPrivate: false,
-        children: groupMap.get(title) || [],
-      }))
-      .filter(g => g.children.length > 0)
+    const groups: IconGroup[] = []
+    let index = 0
+    for (const node of root.subFolders.values()) {
+      index++
+      // 既无条目也无子目录的空目录不生成分组
+      if (node.children.length === 0 && node.subFolders.size === 0)
+        continue
+      groups.push(toIconGroup(node, index))
+    }
 
     if (groups.length === 0 || totalItems === 0)
       throw new BrowserBookmarkFormatError('No valid bookmarks found')
 
     return {
       groups,
+      totalGroups: countGroups(root),
       totalItems,
       skippedNonWebLinks,
       skippedDuplicateDomains,
@@ -261,6 +320,7 @@ function createGroupCollector(options: BrowserBookmarkParseOptions) {
  * 兼容：
  * - Chrome / Edge 外层 <DL> 嵌套与内嵌 ICON="data:image/..." Base64 图标
  * - Safari 无外层 <DL>、未闭合 <DT>/<P>、FOLDED 属性及 com.apple.ReadingList
+ * - 多层级目录：按原始目录层级生成嵌套分组（超过 3 层合并进最后一层）
  */
 export function parseBrowserBookmarksHtml(
   rawHtml: string,
@@ -278,7 +338,7 @@ export function parseBrowserBookmarksHtml(
 
   const lowerHead = html.slice(0, 4096).toLowerCase()
   let sourceBrowser: 'safari' | 'chromium' | 'generic' = 'generic'
-  if (lowerHead.includes('com.apple.readinglist') || /\<h3[^>]*\bfolded\b/i.test(html))
+  if (lowerHead.includes('com.apple.readinglist') || /<h3[^>]*\bfolded\b/i.test(html))
     sourceBrowser = 'safari'
   else if (/personal_toolbar_folder/i.test(html) || /\bicon="data:image\//i.test(html))
     sourceBrowser = 'chromium'
