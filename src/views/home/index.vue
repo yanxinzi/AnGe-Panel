@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { VueDraggable } from 'vue-draggable-plus'
 import type { DropdownOption } from 'naive-ui'
-import { NBackTop, NDropdown, NEllipsis, NModal, NSkeleton, NSpin, useDialog, useMessage } from 'naive-ui'
+import { NBackTop, NCheckbox, NDropdown, NEllipsis, NInput, NModal, NSkeleton, NSpin, useDialog, useMessage } from 'naive-ui'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import AppIcon from './components/AppIcon/index.vue'
 import FolderGroup from './components/FolderGroup.vue'
@@ -9,7 +9,7 @@ import { FOLDER_CONTEXT_KEY, type FolderContext, type FolderGroupData } from './
 import { Clock, SearchBox } from '@/components/deskModule'
 import { SvgIcon } from '@/components/common'
 import { deletes, edit, getListWithGroups, saveSortBatch } from '@/api/panel/itemIcon'
-import { edit as editGroupApi, saveSort as saveGroupSortApi } from '@/api/panel/itemIconGroup'
+import { deletes as deletesGroupApi, edit as editGroupApi, saveSort as saveGroupSortApi } from '@/api/panel/itemIconGroup'
 import { copyToClipboard, isImeComposing, isSafeNavigationUrl, resetMobileViewportScale, sanitizeFooterHtml, setTitle, toSafeCssUrl, updateLocalUserInfo } from '@/utils/cmn'
 import { clearActiveCollapseTimers, createCollapseTransitionHandlers } from '@/utils/collapseTransition'
 import { renderLanguageOptionIcon } from '@/utils/choiceIcons'
@@ -56,6 +56,10 @@ const dropdownMenuX = ref(0)
 const dropdownMenuY = ref(0)
 const dropdownShow = ref(false)
 const currentRightSelectItem = ref<Panel.ItemInfo | null>(null)
+/** 右键选中的子目录（多层级目录：文件夹图块右键菜单） */
+const currentRightSelectGroup = ref<ItemGroup | null>(null)
+/** 多层级目录最大层数（与后端 maxGroupNestDepth 一致） */
+const MAX_FOLDER_NEST_DEPTH = 3
 const currentAddItemIconGroupId = ref<number | undefined>()
 
 const GROUP_TYPE_STORAGE_KEY = 'sp_home_active_group_type'
@@ -369,6 +373,82 @@ function folderGroupItems(groupId?: number): Panel.ItemInfo[] {
   return items.value.find(g => Number(g.id) === groupId)?.items || []
 }
 
+/** 全量数据（items.value）里的直属子目录：菜单候选与删除统计用，不受搜索筛选影响。parentId 允许为 0（顶级） */
+function fullChildGroupsOf(parentId?: number): ItemGroup[] {
+  if (parentId === undefined || parentId === null)
+    return []
+  const normalized = Number(parentId)
+  if (Number.isNaN(normalized))
+    return []
+  return items.value.filter(g => Number(g.parentId || 0) === normalized)
+}
+
+function fullDescendantIdsOf(groupId: number): Set<number> {
+  const result = new Set<number>()
+  const stack = fullChildGroupsOf(groupId).map(g => Number(g.id))
+  while (stack.length > 0) {
+    const next = stack.pop() as number
+    if (!next || result.has(next))
+      continue
+    result.add(next)
+    stack.push(...fullChildGroupsOf(next).map(g => Number(g.id)))
+  }
+  return result
+}
+
+/** 以 groupId 为根的子树高度（无子目录 = 1） */
+function fullSubtreeHeightOf(groupId: number): number {
+  let height = 0
+  let layer = [groupId]
+  while (layer.length > 0) {
+    height++
+    const next: number[] = []
+    for (const id of layer)
+      next.push(...fullChildGroupsOf(id).map(g => Number(g.id)))
+    layer = next.filter(id => Boolean(id))
+  }
+  return Math.max(height, 1)
+}
+
+function groupItemsOf(groupId?: number): Panel.ItemInfo[] {
+  if (!groupId)
+    return []
+  return items.value.find(g => Number(g.id) === groupId)?.items || []
+}
+
+/** 该目录自身条目 + 全部子孙目录与条目（删除弹窗里告知影响范围） */
+function countFolderContent(groupId: number): { groups: number; items: number } {
+  let groups = 0
+  let items = groupItemsOf(groupId).length
+  for (const id of fullDescendantIdsOf(groupId)) {
+    groups++
+    items += groupItemsOf(id).length
+  }
+  return { groups, items }
+}
+
+/**
+ * 「移动到」候选：按目录树顺序（一级目录及其子目录紧随其后），子目录带上级路径便于区分同名目录。
+ * movingHeight 为被移动子树的高度（条目填 0，目录填自身子树高度），保证嵌套后不超过最大层数。
+ */
+function moveTargetGroupList(excludeGroupId: number | undefined, blockedIds: Set<number> | undefined, movingHeight: number): Array<{ group: ItemGroup; label: string }> {
+  const list: Array<{ group: ItemGroup; label: string }> = []
+  const walk = (parentId: number, depth: number, path: string[]) => {
+    for (const group of fullChildGroupsOf(parentId)) {
+      const id = Number(group.id)
+      if (!id || id === excludeGroupId || blockedIds?.has(id))
+        continue
+      if (depth + movingHeight > MAX_FOLDER_NEST_DEPTH)
+        continue
+      const title = (group.title || '').trim()
+      list.push({ group, label: path.length > 0 ? `${path.join(' › ')} › ${title}` : title })
+      walk(id, depth + 1, [...path, title])
+    }
+  }
+  walk(0, 0, [])
+  return list
+}
+
 function isFolderExpanded(groupId?: number): boolean {
   if (!groupId)
     return false
@@ -434,6 +514,9 @@ provide<FolderContext>(FOLDER_CONTEXT_KEY, {
     touchstart: (e, item) => handleItemTouchStart(e, item),
     touchmove: e => handleItemTouchMove(e),
     touchend: e => handleItemTouchEnd(e),
+  },
+  group: {
+    contextmenu: (e, group, groupIndex) => handleFolderContextMenu(e, group as ItemGroup, groupIndex),
   },
   isExpanded: groupId => isFolderExpanded(groupId),
   toggle: groupId => toggleFolderExpanded(groupId),
@@ -1528,11 +1611,17 @@ async function handleMoveItemToGroup(item: Panel.ItemInfo, targetGroupId: number
 
 function handleRightMenuSelect(key: string | number) {
   dropdownShow.value = false
+  const keyStr = String(key)
+
+  const rightGroup = currentRightSelectGroup.value
+  if (rightGroup) {
+    handleFolderMenuSelect(rightGroup, keyStr)
+    return
+  }
+
   const selected = currentRightSelectItem.value
   if (!selected)
     return
-
-  const keyStr = String(key)
   if (keyStr.startsWith('link:')) {
     const matched = getItemLinks(selected).find(lk => lk.key === keyStr)
     if (matched?.url) {
@@ -1681,6 +1770,230 @@ async function copyUrlToClipboard(url: string) {
     ms.error(t('common.copyFailManual'))
 }
 
+/** 子目录（文件夹图块）右键：与网站条目同一套菜单机制（同一 NDropdown 实例） */
+function handleFolderContextMenu(e: MouseEvent, group: ItemGroup, _groupIndex: number) {
+  if (!isLoggedIn.value || isDragging.value)
+    return
+  e.preventDefault()
+  e.stopPropagation()
+  if (isMobile.value || touchLongPressTriggered || Date.now() < suppressOutsideCloseUntil)
+    return
+  currentRightSelectItem.value = null
+  currentRightSelectGroup.value = group
+  dropdownShow.value = false
+  nextTick().then(() => {
+    dropdownShow.value = true
+    dropdownMenuX.value = e.clientX
+    dropdownMenuY.value = e.clientY
+  })
+}
+
+/** 把子目录内的网站与子目录整体提升到指定上级（删除目录但保留内容时用） */
+async function liftFolderContentToParent(group: ItemGroup, parentId: number): Promise<boolean> {
+  const groupId = Number(group.id || 0)
+  const groupType = group.groupType || currentGroupType.value
+  let allOk = true
+
+  for (const child of fullChildGroupsOf(groupId)) {
+    const res = await editGroupApi({
+      ...child,
+      title: (child.title || '').trim(),
+      icon: child.icon || 'lucide:folder',
+      groupType: child.groupType || groupType,
+      isPrivate: Boolean(child.isPrivate),
+      parentId,
+    })
+    if (res.code !== 0)
+      allOk = false
+  }
+
+  for (const item of groupItemsOf(groupId)) {
+    const res = await edit({ ...item, itemIconGroupId: parentId })
+    if (res.code !== 0)
+      allOk = false
+  }
+
+  return allOk
+}
+
+/** 重命名子目录：与网站条目「编辑」一致走弹窗（子目录图块内没有一级目录那种就地改名输入） */
+function handleRenameFolder(group: ItemGroup) {
+  const groupId = Number(group.id || 0)
+  if (!groupId || isSavingGroupTitle.value)
+    return
+
+  const nameRef = ref((group.title || '').trim())
+  const invalidRef = ref(false)
+  let dialogInst: { destroy: () => void } | null = null
+
+  const commit = async (): Promise<boolean> => {
+    const trimmed = nameRef.value.trim()
+    if (!trimmed) {
+      invalidRef.value = true
+      return false
+    }
+    isSavingGroupTitle.value = true
+    try {
+      const res = await editGroupApi({
+        ...group,
+        title: trimmed,
+        icon: group.icon || 'lucide:folder',
+        groupType: group.groupType || currentGroupType.value,
+        isPrivate: Boolean(group.isPrivate),
+      })
+      if (res.code !== 0) {
+        ms.error(`${t('common.saveFail')}: ${res.msg || ''}`)
+        return false
+      }
+      ms.success(t('common.saveSuccess'))
+      currentRightSelectGroup.value = null
+      getList()
+      panelState.bumpGroupsVersion()
+      nextTick(() => recalcCatalogDots())
+      return true
+    }
+    finally {
+      isSavingGroupTitle.value = false
+    }
+  }
+
+  dialogInst = dialog.create({
+    title: t('panelHome.renameFolderTitle'),
+    content: () => h('div', { style: 'display: flex; flex-direction: column; gap: 8px;' }, [
+      h(NInput, {
+        'value': nameRef.value,
+        'maxlength': 20,
+        'autofocus': true,
+        'placeholder': t('panelHome.groupNameEmpty'),
+        'onUpdate:value': (val: string) => {
+          nameRef.value = val
+          invalidRef.value = false
+        },
+        'onKeydown': (e: KeyboardEvent) => {
+          if (e.key !== 'Enter')
+            return
+          e.preventDefault()
+          commit().then((ok) => {
+            if (ok)
+              dialogInst?.destroy()
+          })
+        },
+      }),
+      invalidRef.value
+        ? h('div', { style: 'font-size: 12px; color: var(--sp-crimson);' }, t('panelHome.groupNameEmpty'))
+        : null,
+    ]),
+    positiveText: t('common.confirm'),
+    negativeText: t('common.cancel'),
+    transformOrigin: 'center',
+    onPositiveClick: () => commit(),
+  })
+}
+
+/** 删除子目录：默认保留目录内网站（与子目录一起提升到上级），勾选后连同网站一并删除 */
+function handleDeleteFolder(group: ItemGroup) {
+  const groupId = Number(group.id || 0)
+  if (!groupId || isMovingItem || isSavingSort.value)
+    return
+
+  const parentId = Number(group.parentId || 0)
+  const parentGroup = parentId ? items.value.find(g => Number(g.id) === parentId) : null
+  const { groups: childGroupCount, items: childItemCount } = countFolderContent(groupId)
+  const keepSites = ref(true)
+  const hasParent = parentId > 0 && Boolean(parentGroup)
+
+  const hint = hasParent
+    ? t('panelHome.deleteFolderHint', { parent: (parentGroup?.title || '').trim() || t('panelHome.folderParentFallback'), groups: childGroupCount, items: childItemCount })
+    : t('panelHome.deleteFolderTopHint', { groups: childGroupCount, items: childItemCount })
+
+  const runDelete = async (keepContent: boolean) => {
+    if (keepContent && hasParent) {
+      const ok = await liftFolderContentToParent(group, parentId)
+      if (!ok)
+        ms.warning(t('panelHome.folderLiftPartial'))
+    }
+    deletesGroupApi([groupId]).then(({ code, msg }) => {
+      if (code !== 0) {
+        ms.error(`${t('common.deleteFail')}: ${msg}`)
+        getList()
+        return
+      }
+      ms.success((keepContent && hasParent)
+        ? t('panelHome.deleteFolderKeptSuccess')
+        : t('common.deleteSuccess'))
+      currentRightSelectGroup.value = null
+      getList()
+      panelState.bumpGroupsVersion()
+      nextTick(() => recalcCatalogDots())
+    })
+  }
+
+  dialog.warning({
+    title: t('panelHome.deleteFolderTitle', { name: (group.title || '').trim() }),
+    content: () => h('div', { style: 'display: flex; flex-direction: column; gap: 10px;' }, [
+      h('div', { style: 'font-size: 13px; line-height: 1.6; opacity: 0.86;' }, hint),
+      hasParent
+        ? h(NCheckbox, {
+          size: 'small',
+          checked: !keepSites.value,
+          onUpdateChecked: (val: boolean) => {
+            keepSites.value = !val
+          },
+        }, { default: () => t('panelHome.deleteFolderWithItems', { count: childItemCount }) })
+        : null,
+    ]),
+    positiveText: t('common.delete'),
+    negativeText: t('common.cancel'),
+    transformOrigin: 'center',
+    onPositiveClick: () => runDelete(keepSites.value),
+  })
+}
+
+/** 子目录右键菜单分发：移动到 / 编辑（就地改名）/ 删除 */
+function handleFolderMenuSelect(group: ItemGroup, keyStr: string) {
+  if (keyStr.startsWith('folder-move:')) {
+    const targetGroupId = Number(keyStr.slice('folder-move:'.length))
+    if (targetGroupId > 0)
+      handleMoveFolderToGroup(group, targetGroupId)
+    return
+  }
+  switch (keyStr) {
+    case 'folder-rename':
+      handleRenameFolder(group)
+      break
+    case 'folder-delete':
+      handleDeleteFolder(group)
+      break
+    default:
+      break
+  }
+}
+
+/** 移动子目录到目标上级（含顶级），本地按目录树重排后整体刷新 */
+function handleMoveFolderToGroup(group: ItemGroup, targetGroupId: number) {
+  const groupId = Number(group.id || 0)
+  if (!groupId || groupId === targetGroupId || isSavingSort.value)
+    return
+  editGroupApi({
+    ...group,
+    title: (group.title || '').trim(),
+    icon: group.icon || 'lucide:folder',
+    groupType: group.groupType || currentGroupType.value,
+    isPrivate: Boolean(group.isPrivate),
+    parentId: targetGroupId,
+  }).then(({ code, msg }) => {
+    if (code !== 0) {
+      ms.error(`${t('common.saveFail')}: ${msg}`)
+      return
+    }
+    ms.success(t('common.saveSuccess'))
+    currentRightSelectGroup.value = null
+    getList()
+    panelState.bumpGroupsVersion()
+    nextTick(() => recalcCatalogDots())
+  })
+}
+
 function handleContextMenu(e: MouseEvent, _itemGroupIndex: number, item: Panel.ItemInfo) {
   clearPendingItemClick()
   if (isDragging.value)
@@ -1690,6 +2003,7 @@ function handleContextMenu(e: MouseEvent, _itemGroupIndex: number, item: Panel.I
   if (isMobile.value || touchLongPressTriggered || Date.now() < suppressOutsideCloseUntil)
     return
   currentRightSelectItem.value = item
+  currentRightSelectGroup.value = null
   dropdownShow.value = false
   nextTick().then(() => {
     dropdownShow.value = true
@@ -2006,35 +2320,35 @@ async function handleDragEnd(evt: any) {
   }
 }
 
-const dropdownMenuOptions = computed<DropdownOption[]>(() => {
+const renderIconLabel = (label: string, iconName: string, danger = false) =>
+  h(
+    'div',
+    {
+      class: 'flex items-center gap-2',
+      style: danger ? { color: 'var(--sp-crimson)' } : undefined,
+    },
+    [
+      h(SvgIcon, { icon: iconName, style: 'font-size: 15px; opacity: 0.8; flex-shrink: 0;' }),
+      h('span', null, label),
+    ],
+  )
+
+const renderGroupMoveOption = (title: string) =>
+  h(
+    'div',
+    {
+      class: 'sp-menu-group-row',
+      title,
+    },
+    [
+      h(SvgIcon, { icon: 'lucide:folder', style: 'font-size: 15px; opacity: 0.8; flex-shrink: 0;' }),
+      h('span', { class: 'sp-menu-group-text' }, title),
+    ],
+  )
+
+const itemDropdownMenuOptions = computed<DropdownOption[]>(() => {
   const options: DropdownOption[] = []
   const selected = currentRightSelectItem.value
-
-  const renderIconLabel = (label: string, iconName: string, danger = false) =>
-    h(
-      'div',
-      {
-        class: 'flex items-center gap-2',
-        style: danger ? { color: 'var(--sp-crimson)' } : undefined,
-      },
-      [
-        h(SvgIcon, { icon: iconName, style: 'font-size: 15px; opacity: 0.8; flex-shrink: 0;' }),
-        h('span', null, label),
-      ],
-    )
-
-  const renderGroupMoveOption = (title: string) =>
-    h(
-      'div',
-      {
-        class: 'sp-menu-group-row',
-        title,
-      },
-      [
-        h(SvgIcon, { icon: 'lucide:folder', style: 'font-size: 15px; opacity: 0.8; flex-shrink: 0;' }),
-        h('span', { class: 'sp-menu-group-text' }, title),
-      ],
-    )
 
   const renderLinkOption = (link: ResolvedItemLink) =>
     h(
@@ -2076,11 +2390,13 @@ const dropdownMenuOptions = computed<DropdownOption[]>(() => {
     if (links.length > 0)
       options.push({ type: 'divider', key: 'div-actions' })
 
-    const otherGroups = items.value.filter(g => g.id && (g.id as number) !== (selected?.itemIconGroupId as number))
+    // 条目不占层级（movingHeight = 0），候选按目录树顺序：一级目录及其子目录紧随其后
+    const otherGroups = moveTargetGroupList(undefined, undefined, 0)
+      .filter(entry => Number(entry.group.id) !== Number(selected?.itemIconGroupId as number))
     const moveChildren: DropdownOption[] = otherGroups.length > 0
-      ? otherGroups.map(g => ({
-        key: `move:${g.id}`,
-        label: () => renderGroupMoveOption(g.title || ''),
+      ? otherGroups.map(entry => ({
+        key: `move:${entry.group.id}`,
+        label: () => renderGroupMoveOption(entry.label),
       }))
       : [{
           key: 'move-empty',
@@ -2102,8 +2418,45 @@ const dropdownMenuOptions = computed<DropdownOption[]>(() => {
   return options
 })
 
+/** 子目录（文件夹图块）右键菜单：移动到 / 编辑（改名）/ 删除，与网站条目保持同一套交互 */
+const folderDropdownMenuOptions = computed<DropdownOption[]>(() => {
+  const group = currentRightSelectGroup.value
+  const groupId = Number(group?.id || 0)
+  if (!group || !groupId || !isLoggedIn.value)
+    return []
+
+  const currentParentId = Number(group.parentId || 0)
+  const targets = moveTargetGroupList(groupId, fullDescendantIdsOf(groupId), fullSubtreeHeightOf(groupId))
+    .filter(entry => Number(entry.group.id) !== currentParentId)
+  const moveChildren: DropdownOption[] = targets.length > 0
+    ? targets.map(entry => ({
+      key: `folder-move:${entry.group.id}`,
+      label: () => renderGroupMoveOption(entry.label),
+    }))
+    : [{
+        key: 'folder-move-empty',
+        label: t('panelHome.noOtherGroup'),
+        disabled: true,
+      }]
+
+  return [
+    {
+      label: () => renderIconLabel(t('panelHome.moveTo'), 'lucide:folder-input'),
+      key: 'folder-move-to',
+      children: moveChildren,
+    },
+    { label: () => renderIconLabel(t('common.edit'), 'lucide:square-pen'), key: 'folder-rename' },
+    { label: () => renderIconLabel(t('common.delete'), 'lucide:trash-2', true), key: 'folder-delete' },
+  ]
+})
+
+/** 右键菜单内容按本次选中的对象（条目 / 子目录）切换 */
+const dropdownMenuOptions = computed<DropdownOption[]>(() =>
+  currentRightSelectGroup.value ? folderDropdownMenuOptions.value : itemDropdownMenuOptions.value,
+)
+
 function getDropdownMenuProps(option: DropdownOption | undefined) {
-  if (option?.key === 'move-to')
+  if (option?.key === 'move-to' || option?.key === 'folder-move-to')
     return { class: 'sp-move-submenu' }
   return {}
 }

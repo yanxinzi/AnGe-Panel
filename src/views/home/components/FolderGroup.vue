@@ -66,6 +66,7 @@ function handleToggle() {
     :aria-label="group.title"
     :title="group.title"
     @click.stop="handleToggle"
+    @contextmenu="(e: MouseEvent) => ctx.group.contextmenu(e, group, groupIndex)"
   >
     <!-- 紧凑宫格：1 / 4 / 9 缩略预览 -->
     <span v-if="!infoStyle" class="sp-folder-box" :class="[cleanClass, `is-count-${previewMode}`]">
@@ -360,6 +361,8 @@ function handleToggle() {
 
 /* 展开区：整行跨列，紧随其图块所在行下方 */
 .sp-folder-children {
+  /* 高度动画期间把内部布局与绘制隔离在本元素内，减少每帧整页重排/重绘（视觉无变化，overflow 已裁剪） */
+  contain: layout paint;
   grid-column: 1 / -1;
   width: 100%;
   margin-left: calc((var(--sp-compact-tile-w, 84px) - var(--sp-compact-box-w, 60px)) / 2);
@@ -381,6 +384,8 @@ function handleToggle() {
 
 /* 与首页 .sp-icon-compact-grid 的列宽/间距保持一致（移动端另有覆盖） */
 .sp-folder-children-grid {
+  /* 与首页 .sp-icon-compact-grid 的列宽/间距保持一致（移动端另有覆盖） */
+  contain: layout;
   --sp-compact-tile-w: 84px;
   --sp-compact-box-w: 60px;
   display: grid;

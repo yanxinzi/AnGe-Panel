@@ -29,10 +29,16 @@ export interface FolderItemHandlers {
   touchend: (e: TouchEvent) => void
 }
 
+/** 子目录（文件夹图块）自身的操作入口：与首页条目右键菜单同源 */
+export interface FolderGroupHandlers {
+  contextmenu: (e: MouseEvent, group: Panel.ItemIconGroup, groupIndex: number) => void
+}
+
 /** 首页向子目录组件注入的上下文 */
 export interface FolderContext {
   ui: () => FolderUiSnapshot
   item: FolderItemHandlers
+  group: FolderGroupHandlers
   isExpanded: (groupId: number) => boolean
   toggle: (groupId: number) => void
   itemsOf: (groupId: number) => Panel.ItemInfo[]

@@ -90,8 +90,13 @@ export interface CollapseTransitionHandlers {
  * 生成一套折叠过渡钩子；onSettled 在展开/收起动画结束后触发（用于重算依赖布局的元素）。
  */
 export function createCollapseTransitionHandlers(onSettled?: () => void): CollapseTransitionHandlers {
+  // 收尾重算（目录点位置等）会触发同步重排，放到下一帧执行，避免拖住动画最后一帧造成卡顿
   const settle = () => {
-    if (onSettled)
+    if (!onSettled)
+      return
+    if (typeof requestAnimationFrame === 'function')
+      requestAnimationFrame(() => onSettled())
+    else
       onSettled()
   }
 
