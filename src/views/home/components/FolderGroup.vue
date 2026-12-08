@@ -135,7 +135,7 @@ function handleToggle() {
         <span class="sp-folder-breadcrumb-text">{{ breadcrumb.join(' › ') }}</span>
       </div>
 
-      <div class="sp-folder-children-grid" :class="{ 'is-info': infoStyle }">
+      <div class="sp-folder-children-grid" :class="{ 'is-info': infoStyle }" data-collapse-promote>
         <a
           v-for="item in items"
           :key="item.id"
@@ -361,8 +361,8 @@ function handleToggle() {
 
 /* 展开区：整行跨列，紧随其图块所在行下方 */
 .sp-folder-children {
-  /* 高度动画期间把内部布局与绘制隔离在本元素内，减少每帧整页重排/重绘（视觉无变化，overflow 已裁剪） */
-  contain: layout paint;
+  /* 与一级目录 .sp-group-body 一致：不加 contain / overflow，高度动画期间的裁剪靠动画期 clip-path */
+  position: relative;
   grid-column: 1 / -1;
   width: 100%;
   margin-left: calc((var(--sp-compact-tile-w, 84px) - var(--sp-compact-box-w, 60px)) / 2);
@@ -372,7 +372,6 @@ function handleToggle() {
   box-sizing: border-box;
   border-radius: var(--sp-ui-radius);
   background-color: var(--sp-icon-slot-bg, transparent);
-  overflow: hidden;
 }
 
 .sp-folder-children.is-info {
@@ -385,7 +384,7 @@ function handleToggle() {
 /* 与首页 .sp-icon-compact-grid 的列宽/间距保持一致（移动端另有覆盖） */
 .sp-folder-children-grid {
   /* 与首页 .sp-icon-compact-grid 的列宽/间距保持一致（移动端另有覆盖） */
-  contain: layout;
+  /* 动画期间由 collapseTransition 临时挂 will-change（data-collapse-promote），避免缩小裁剪时每帧重新光栅化整块内容 */
   --sp-compact-tile-w: 84px;
   --sp-compact-box-w: 60px;
   display: grid;

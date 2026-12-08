@@ -37,6 +37,19 @@ export function resetCollapseTransitionStyles(el: HTMLElement) {
   el.style.transition = ''
   el.style.clipPath = ''
   el.style.willChange = ''
+  const promoted = el.querySelector<HTMLElement>('[data-collapse-promote]')
+  if (promoted)
+    promoted.style.willChange = ''
+}
+
+/**
+ * 动画期间把内部尺寸不变的内容块提升为独立合成层：
+ * 父元素高度收缩时只需在合成阶段重新裁剪，避免每帧重新光栅化整块内容（掉帧主因）。
+ */
+function promoteCollapseContent(el: HTMLElement) {
+  const promoted = el.querySelector<HTMLElement>('[data-collapse-promote]')
+  if (promoted)
+    promoted.style.willChange = 'transform, opacity'
 }
 
 function finishCollapseTransition(el: HTMLElement, done: () => void, fallbackMs: number) {
@@ -104,6 +117,7 @@ export function createCollapseTransitionHandlers(onSettled?: () => void): Collap
     beforeEnter(el: Element) {
       const target = el as HTMLElement
       clearCollapseWatcher(target)
+      promoteCollapseContent(target)
       if (prefersReducedMotion())
         return
       target.style.height = '0px'
@@ -132,6 +146,7 @@ export function createCollapseTransitionHandlers(onSettled?: () => void): Collap
     beforeLeave(el: Element) {
       const target = el as HTMLElement
       clearCollapseWatcher(target)
+      promoteCollapseContent(target)
       if (prefersReducedMotion())
         return
       target.style.height = `${target.scrollHeight}px`
