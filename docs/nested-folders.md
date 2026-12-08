@@ -78,3 +78,34 @@ git push --force-with-lease origin feat/nested-folders
 ```
 
 每次同步后在 fork 打 tag（如 `sync-v2.40+bob1`），回滚只需切回上一个 tag。
+
+## 改成私有仓库（GitHub）
+
+官方事实：**公开仓库的 fork 永远是公开的，不能单独把 fork 改成 private**（GitHub 文档原话 "You cannot change the visibility of a fork by itself"、"Public repository forks are public"）。两条路：
+
+### 方案 A：脱离 fork 关系 → 再改私有（保留全部提交历史，推荐）
+
+前提（官方限制）：fork 是公开的、小于 1GB、没有子 fork。
+
+1. 仓库页 → **Settings** → General → 最下方 **Danger Zone** → **Leave fork network** → 勾选确认。
+   - issues / PR / wiki / star / watcher / 子 fork 不保留，**git 提交历史完整保留**；此操作**不可逆**（不能再回到 fork 网络）。
+2. 同一页 Danger Zone → **Change repository visibility** → **Make private**。
+3. 本地或 NAS 继续用原来的 remote 推拉（SSH 已配好）；`upstream` 指向公开上游，仍可 `git fetch upstream` 跟随更新，不受影响。
+
+若按钮不可用（仓库 >1GB 或有子 fork），走方案 B，或联系 GitHub Support 协助脱离。
+
+### 方案 B：推到新建的私有仓库（最彻底）
+
+```bash
+git clone --mirror https://github.com/yanxinzi/AnGe-Panel.git ange-mirror.git
+cd ange-mirror.git
+git remote set-url --push origin git@github.com:<你的账号>/<新私有仓库>.git   # 先在网页建好 private 空仓库
+git push --mirror
+# 确认新仓库里 feat/nested-folders、nested-folders-v1/v2、dist/ 都在，再删除公开的那份
+```
+
+## 本地构建环境备忘
+
+- 无 root 环境：Go 直接解压到任意目录即可（本机曾用 `~/.hermes/cache/scratch/goroot/go`，Go 1.23.4），构建时需设 `GOROOT` / `PATH` / `GOPATH` / `GOMODCACHE` 且 `CGO_ENABLED=0`。
+- Node 22 + **pnpm 8**（`npx --yes pnpm@8 ...`），首次 `install --no-frozen-lockfile`。
+- 自动化验证可复用：CDP 渲染指标差分（`Performance.getMetrics` + `longtask`）判卡顿归属、`Input.dispatchMouseEvent` 驱动右键菜单、几何 rect 逐值对比防 CSS 回归。
