@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ComponentPublicInstance } from 'vue'
-import { nextTick, onMounted, ref } from 'vue'
-import { NButton, NSwitch, useDialog, useMessage } from 'naive-ui'
+import { computed, nextTick, onMounted, ref } from 'vue'
+import { NButton, NSelect, NSwitch, useDialog, useMessage } from 'naive-ui'
 import { VueDraggable } from 'vue-draggable-plus'
 import { deletes, edit, getList, saveSort } from '@/api/panel/itemIconGroup'
 import { SvgIcon } from '@/components/common'
@@ -10,10 +10,14 @@ import { isImeComposing } from '@/utils/cmn'
 import { isApiErrorNotified } from '@/utils/request/apiMessage'
 import { t } from '@/locales'
 
+/** 多层级目录最大层数（与后端 maxGroupNestDepth 保持一致） */
+const MAX_GROUP_NEST_DEPTH = 3
+
 interface DraftGroup {
   title: string
   icon: string
   sort: number
+  parentId: number
   groupType: 'website' | 'webpage'
   isPrivate: boolean
 }
@@ -51,9 +55,134 @@ function createDefaultDraft(groupType: 'website' | 'webpage'): DraftGroup {
     title: '',
     icon: 'lucide:folder',
     sort: 9999,
+    parentId: 0,
     groupType,
     isPrivate: false,
   }
+}
+
+// ---- 多层级目录：目录树索引与上级目录候选 ----
+const groupChildrenMap = computed(() => {
+  const map = new Map<number, number[]>()
+  for (const group of groups.value) {
+    if (typeof group.id !== 'number')
+      continue
+    const parentId = Number(group.parentId || 0)
+    const list = map.get(parentId)
+    if (list)
+      list.push(group.id)
+    else
+      map.set(parentId, [group.id])
+  }
+  return map
+})
+
+const groupParentMap = computed(() => {
+  const map = new Map<number, number>()
+  for (const group of groups.value) {
+    if (typeof group.id === 'number')
+      map.set(group.id, Number(group.parentId || 0))
+  }
+  return map
+})
+
+function depthOfGroup(groupId: number): number {
+  let depth = 0
+  let cursor = groupId
+  const parents = groupParentMap.value
+  while (cursor && depth < MAX_GROUP_NEST_DEPTH + 8) {
+    depth++
+    cursor = parents.get(cursor) || 0
+  }
+  return Math.max(depth, 1)
+}
+
+/** 以 groupId 为根的子树高度（无子目录 = 1） */
+function subtreeHeightOf(groupId: number): number {
+  let height = 0
+  let layer = [groupId]
+  const children = groupChildrenMap.value
+  while (layer.length > 0) {
+    height++
+    const next: number[] = []
+    for (const id of layer)
+      next.push(...(children.get(id) || []))
+    layer = next
+  }
+  return Math.max(height, 1)
+}
+
+function descendantIdsOf(groupId: number): Set<number> {
+  const result = new Set<number>()
+  const children = groupChildrenMap.value
+  const stack = [...(children.get(groupId) || [])]
+  while (stack.length > 0) {
+    const next = stack.pop() as number
+    if (result.has(next))
+      continue
+    result.add(next)
+    stack.push(...(children.get(next) || []))
+  }
+  return result
+}
+
+/** 上级目录候选：同分类、非自身与其子孙、且嵌套后不超过最大层数 */
+function parentOptionsFor(group?: Panel.ItemIconGroup | null): { label: string; value: number }[] {
+  const options = [{ label: t('apps.itemGroupManage.parentRoot'), value: 0 }]
+  const selfId = typeof group?.id === 'number' ? group.id : 0
+  const blocked = selfId ? descendantIdsOf(selfId) : new Set<number>()
+  const movingHeight = selfId ? subtreeHeightOf(selfId) : 1
+  for (const candidate of groups.value) {
+    const id = typeof candidate.id === 'number' ? candidate.id : 0
+    if (!id || id === selfId || blocked.has(id))
+      continue
+    if (depthOfGroup(id) + movingHeight > MAX_GROUP_NEST_DEPTH)
+      continue
+    options.push({ label: candidate.title || '', value: id })
+  }
+  return options
+}
+
+/** 按目录树顺序（父在前、子紧随）排列，便于分组管理里直观看出层级 */
+function sortGroupsByTree(list: Panel.ItemIconGroup[]): Panel.ItemIconGroup[] {
+  const byParent = new Map<number, Panel.ItemIconGroup[]>()
+  for (const group of list) {
+    const parentId = Number(group.parentId || 0)
+    const bucket = byParent.get(parentId)
+    if (bucket)
+      bucket.push(group)
+    else
+      byParent.set(parentId, [group])
+  }
+  const result: Panel.ItemIconGroup[] = []
+  const visited = new Set<number>()
+  const walk = (parentId: number, depth: number) => {
+    if (depth > MAX_GROUP_NEST_DEPTH + 1)
+      return
+    for (const group of byParent.get(parentId) || []) {
+      const id = typeof group.id === 'number' ? group.id : 0
+      if (!id || visited.has(id))
+        continue
+      visited.add(id)
+      result.push(group)
+      walk(id, depth + 1)
+    }
+  }
+  walk(0, 1)
+  // 兜底：父目录数据异常（指向未加载的分组）时仍列出，避免分组凭空消失
+  for (const group of list) {
+    const id = typeof group.id === 'number' ? group.id : 0
+    if (!id || visited.has(id))
+      continue
+    visited.add(id)
+    result.push(group)
+  }
+  return result
+}
+
+function depthOfRow(group: Panel.ItemIconGroup): number {
+  const id = typeof group.id === 'number' ? group.id : 0
+  return id ? depthOfGroup(id) : 1
 }
 
 function setEditInputRef(el: Element | ComponentPublicInstance | null) {
@@ -173,6 +302,50 @@ function handleRowPublicChange(groupInfo: Panel.ItemIconGroup, isPublic: boolean
     panelState.bumpGroupsVersion()
   }).catch(() => {
     groupInfo.isPrivate = prevPrivate
+    ms.error(t('common.networkError'))
+  }).finally(() => {
+    const nextMap = { ...togglingIds.value }
+    delete nextMap[id]
+    togglingIds.value = nextMap
+  })
+}
+
+function handleDraftParentChange(parentId: number) {
+  if (!draftGroup.value)
+    return
+  draftGroup.value.parentId = parentId
+}
+
+/** 行内切换上级目录（浏览态即刻保存） */
+function handleParentChange(groupInfo: Panel.ItemIconGroup, parentId: number) {
+  const id = groupInfo.id
+  if (typeof id !== 'number' || isRowToggling(id))
+    return
+  const prevParentId = Number(groupInfo.parentId || 0)
+  if (prevParentId === parentId)
+    return
+
+  togglingIds.value = { ...togglingIds.value, [id]: true }
+  groupInfo.parentId = parentId
+
+  edit({
+    ...groupInfo,
+    title: (groupInfo.title || '').trim(),
+    groupType: groupInfo.groupType || currentGroupType.value,
+    isPrivate: Boolean(groupInfo.isPrivate),
+    parentId,
+  }).then((res) => {
+    if (res.code !== 0) {
+      groupInfo.parentId = prevParentId
+      if (!isApiErrorNotified(res))
+        ms.error(res.msg || t('common.saveFail'))
+      return
+    }
+    ms.success(t('common.saveSuccess'))
+    refreshList()
+    panelState.bumpGroupsVersion()
+  }).catch(() => {
+    groupInfo.parentId = prevParentId
     ms.error(t('common.networkError'))
   }).finally(() => {
     const nextMap = { ...togglingIds.value }
@@ -356,7 +529,7 @@ function refreshList() {
     if (seq !== listSeq || reqType !== currentGroupType.value)
       return
     if (code === 0)
-      groups.value = data.list || []
+      groups.value = sortGroupsByTree(data.list || [])
   })
 }
 
@@ -416,7 +589,7 @@ onMounted(() => {
           class="sp-gm-row"
           :class="{ 'is-editing': editingId === item.id }"
         >
-          <div class="sp-gm-main">
+          <div class="sp-gm-main" :style="depthOfRow(item) > 1 ? { paddingLeft: `${(depthOfRow(item) - 1) * 18}px` } : undefined">
             <span
               v-if="editingId !== item.id"
               class="sp-gm-drag-handle"
@@ -485,6 +658,18 @@ onMounted(() => {
             >
               {{ item.title }}
             </span>
+          </div>
+
+          <div class="sp-gm-parent-select" :title="$t('apps.itemGroupManage.parentDirectory')">
+            <NSelect
+              size="tiny"
+              :value="Number(item.parentId || 0)"
+              :options="parentOptionsFor(item)"
+              :disabled="savingEdit || isRowToggling(item.id)"
+              :consistent-menu-width="false"
+              :aria-label="$t('apps.itemGroupManage.parentDirectory')"
+              @update:value="(val: number) => handleParentChange(item, val)"
+            />
           </div>
 
           <div
@@ -622,6 +807,18 @@ onMounted(() => {
             @input="draftError = ''"
             @keydown="handleDraftKeydown"
           >
+        </div>
+
+        <div class="sp-gm-parent-select" :title="$t('apps.itemGroupManage.parentDirectory')">
+          <NSelect
+            size="tiny"
+            :value="Number(draftGroup.parentId || 0)"
+            :options="parentOptionsFor(null)"
+            :disabled="savingDraft"
+            :consistent-menu-width="false"
+            :aria-label="$t('apps.itemGroupManage.parentDirectory')"
+            @update:value="handleDraftParentChange"
+          />
         </div>
 
         <div
@@ -775,8 +972,14 @@ onMounted(() => {
   min-width: 0;
 }
 
+/* 多层级目录：所属上级下拉（浏览态与编辑态一致展示） */
+.sp-gm-parent-select {
+  flex-shrink: 0;
+  width: 96px;
+}
+
 .sp-gm-title-text {
-  min-width: 0;
+  min-width: 60px;
   line-height: 28px;
 }
 

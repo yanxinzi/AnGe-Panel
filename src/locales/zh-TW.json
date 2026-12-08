@@ -280,6 +280,8 @@
       "deleteWarnText": "確定要刪除此分組 [{name}] 嗎？刪除後此分組內的項目將會遺失。",
       "groupName": "分組名稱",
       "groupNameRequired": "請輸入分組名稱",
+      "parentDirectory": "所屬上層目錄",
+      "parentRoot": "頂層目錄",
       "visibility": "可見範圍",
       "visibilityPrivate": "私有",
       "visibilityPrivateHint": "僅登入後可見，未登入使用者無法看到此分組",

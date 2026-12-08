@@ -280,6 +280,8 @@
       "deleteWarnText": "你确定删除此分组[{name}]，删除后此分组应用图标将丢失？",
       "groupName": "分组名称",
       "groupNameRequired": "请输入分组名称",
+      "parentDirectory": "所属上级目录",
+      "parentRoot": "顶级目录",
       "visibility": "可见范围",
       "visibilityPrivate": "私有",
       "visibilityPrivateHint": "仅登录后可见，未登录用户无法看到此分组",
